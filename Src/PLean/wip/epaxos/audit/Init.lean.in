@@ -1,0 +1,111 @@
+import Examples.EPaxos.Model
+open PLean
+
+namespace EPaxos
+
+theorem ifp {α : Type} {p : Prop} [Decidable p] (h : p) {a b : α} :
+    (if p then a else b) = a := by simp [h]
+
+theorem ifn {α : Type} {p : Prop} [Decidable p] (h : ¬ p) {a b : α} :
+    (if p then a else b) = b := by simp [h]
+
+theorem exists_bound (l : List Nat) : ∃ N, ∀ x ∈ l, x < N := by
+  induction l with
+  | nil => exact ⟨0, by simp⟩
+  | cons h t ih =>
+    obtain ⟨N, hN⟩ := ih
+    refine ⟨max N (h + 1), ?_⟩
+    intro x hx
+    rcases List.mem_cons.mp hx with rfl | hx
+    · omega
+    · have := hN x hx; omega
+
+/-- The initial conditions have a model, for every choice of the parameters that meets the
+bound on the number of replicas and has no `null` replica. -/
+theorem init_exists (h0 : ¬ MachineRef.null ∈ replicas)
+    (hb : 0 ≤ fastFail ∧ fastFail ≤ maxFail ∧ (replicas.card : Int) ≥ 2 * maxFail + 1 ∧
+      (replicas.card : Int) ≥ 2 * fastFail + maxFail + 1) :
+    ∃ g : GW, InitConditions g := by
+  obtain ⟨N, hN⟩ := exists_bound replicas.support
+  have hpos : 0 < replicas.card := by omega
+  obtain ⟨m0, hm0⟩ : ∃ m0, m0 ∈ replicas.support := by
+    unfold PSet.card at hpos
+    cases hs : replicas.support with
+    | nil => rw [hs] at hpos; simp at hpos
+    | cons a t => exact ⟨a, by simp⟩
+  have hm0' : replicas.mem m0 = true := (PSet.mem_support _ _).mp hm0
+  have hlt : ∀ r : Nat, replicas.mem r = true → r < N := fun r hr =>
+    hN r ((PSet.mem_support _ _).mpr hr)
+  have h0' : replicas.mem 0 = false := by
+    cases h : replicas.mem 0 with
+    | false => rfl
+    | true => exact absurd h h0
+  let fr : F := { Replica_st := .empty, Replica_next := 0, Replica_pa := .empty,
+                  Replica_ac := .empty, Replica_rc := .empty, Replica_waits := .empty,
+                  Env_replica := m0, Env_kind := 0, Env_cmd := 0, Env_cid := default, Env_ballot := 0,
+                  Env_item := default, Env_w := default }
+  let mk : Nat → MachineState S E F G W := fun r =>
+    if replicas.mem r = true then ⟨some S.Replica_Run, fr, some G.none, none, false⟩
+    else if r ≠ 0 ∧ r < N + 1 then ⟨some S.Env_Run, fr, some G.none, none, false⟩
+    else ⟨none, fr, none, none, false⟩
+  have mk1 : ∀ r : Nat, replicas.mem r = true →
+      mk r = ⟨some S.Replica_Run, fr, some G.none, none, false⟩ := fun r h => ifp h
+  have mk2 : ∀ r : Nat, ¬ replicas.mem r = true → (r ≠ 0 ∧ r < N + 1) →
+      mk r = ⟨some S.Env_Run, fr, some G.none, none, false⟩ := fun r h h2 => by
+    show (if _ then _ else _) = _
+    rw [ifn h, ifp h2]
+  have mk3 : ∀ r : Nat, ¬ replicas.mem r = true → ¬ (r ≠ 0 ∧ r < N + 1) →
+      mk r = ⟨none, fr, none, none, false⟩ := fun r h h2 => by
+    show (if _ then _ else _) = _
+    rw [ifn h, ifn h2]
+  have cases3 : ∀ r : Nat, mk r = ⟨some S.Replica_Run, fr, some G.none, none, false⟩ ∨
+      mk r = ⟨some S.Env_Run, fr, some G.none, none, false⟩ ∨ mk r = ⟨none, fr, none, none, false⟩ := by
+    intro r
+    by_cases h : replicas.mem r = true
+    · exact Or.inl (mk1 r h)
+    · by_cases h2 : r ≠ 0 ∧ r < N + 1
+      · exact Or.inr (Or.inl (mk2 r h h2))
+      · exact Or.inr (Or.inr (mk3 r h h2))
+  have hfields : ∀ r, (mk r).fields = fr := by
+    intro r; rcases cases3 r with h | h | h <;> rw [h]
+  have hrep : ∀ r : Nat, (mk r).state = some S.Replica_Run ↔ replicas.mem r = true := by
+    intro r
+    by_cases h : replicas.mem r = true
+    · rw [mk1 r h]; exact ⟨fun _ => h, fun _ => rfl⟩
+    · by_cases h2 : r ≠ 0 ∧ r < N + 1
+      · rw [mk2 r h h2]; exact ⟨fun h' => (by cases h'), fun h' => absurd h' h⟩
+      · rw [mk3 r h h2]; exact ⟨fun h' => (by cases h'), fun h' => absurd h' h⟩
+  refine ⟨{ toWorld := { machines := mk, nextRef := N + 1, net := fun _ => none, clock := 0,
+                         error := none }, log := fun _ => none }, ?_⟩
+  refine ⟨rfl, fun _ => rfl, fun _ => rfl, rfl, ?_, ⟨Nat.succ_pos _, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_, ?_, hb⟩
+  · intro (r : Nat) hr
+    have hr' : N + 1 ≤ r := hr
+    show (mk r).state = none
+    have h1 : ¬ replicas.mem r = true := fun h => by have := hlt r h; omega
+    have h2 : ¬ (r ≠ 0 ∧ r < N + 1) := fun h => by omega
+    rw [mk3 r h1 h2]
+  · show (mk 0).state = none
+    rw [mk3 0 (by rw [h0']; simp) (by simp)]
+  · intro (r : Nat) hr0 hr
+    show ((mk r).state = some S.Replica_Run ∨ (mk r).state = some S.Env_Run) ∧ (mk r).pending ≠ none
+    have hr0' : r ≠ 0 := hr0
+    have hr' : r < N + 1 := hr
+    by_cases h : replicas.mem r = true
+    · rw [mk1 r h]; exact ⟨Or.inl rfl, by simp⟩
+    · rw [mk2 r h ⟨hr0', hr'⟩]; exact ⟨Or.inr rfl, by simp⟩
+  · intro (r : Nat)
+    show (mk r).halted = false ∧ (mk r).waiting = none
+    rcases cases3 r with h | h | h <;> rw [h] <;> exact ⟨rfl, rfl⟩
+  · intro r
+    exact (hrep r).symm
+  · intro r _ i; show ¬ i ∈ (mk r.ref).fields.Replica_st; rw [hfields]; simp [fr, PMap.mem_iff]
+  · intro r _ i; show ¬ i ∈ (mk r.ref).fields.Replica_pa; rw [hfields]; simp [fr, PMap.mem_iff]
+  · intro r _ k; show ¬ k ∈ (mk r.ref).fields.Replica_ac; rw [hfields]; simp [fr, PMap.mem_iff]
+  · intro r _ k; show ¬ k ∈ (mk r.ref).fields.Replica_rc; rw [hfields]; simp [fr, PMap.mem_iff]
+  · intro r _ w; show ¬ w ∈ (mk r.ref).fields.Replica_waits; rw [hfields]; simp [fr, PSet.mem_iff]
+  · intro v _; show (mk v.ref).fields.Env_replica ∈ replicas; rw [hfields]; exact hm0'
+
+#print axioms init_exists
+
+end EPaxos

@@ -1,0 +1,223 @@
+
+namespace EPaxos
+open PLean Std.WP
+
+/-- Two values agree: the same payload, and dependencies with the same members. -/
+def Same (c1 : Int) (d1 : PSet tId) (c2 : Int) (d2 : PSet tId) : Prop := c1 = c2 ∧ d1.Equiv d2
+
+theorem Same.rfl {c d} : Same c d c d := ⟨Eq.refl c, fun _ => Eq.refl _⟩
+
+theorem Same.symm {c1 d1 c2 d2} (h : Same c1 d1 c2 d2) : Same c2 d2 c1 d1 :=
+  ⟨h.1.symm, fun x => (h.2 x).symm⟩
+
+theorem Same.trans {c1 d1 c2 d2 c3 d3} (h1 : Same c1 d1 c2 d2) (h2 : Same c2 d2 c3 d3) :
+    Same c1 d1 c3 d3 :=
+  ⟨h1.1.trans h2.1, fun x => (h1.2 x).trans (h2.2 x)⟩
+
+/-! ## The slow path
+
+`slow_core` is about one world and one recovery whose coordinator has heard from a quorum:
+when a quorum accepted a value at a lower ballot, the recovery holds a committed or an
+accepted answer, and the answer it keeps has that value. It assumes the claim for the
+proposals in between. -/
+
+theorem slow_core (g : GW) (hkind : replicas_kind g)
+    (hacacks : ac_acks g) (hrcacks : rc_acks g) (haco : ac_owner g)
+    (hacr : ac_replied g) (hrcr : rc_replied g) (hbmax : rc_bmax g) (hflags : rc_flags g)
+    (hvfrom : rc_vfrom g) (hv : rc_v g) (hvd : rc_v_deps g) (htop : rc_top g)
+    (hgap : vote_gap g)
+    (hshape : recok_abal g)
+    (hral : reply_accepted_leader g) (hrap : reply_accepted_proposed g)
+    (hrav : reply_accepted_value g) (hravd : reply_accepted_deps g)
+    (hrcl : reply_committed_leader g) (hrcs : reply_committed_slow g)
+    (hrcsd : reply_committed_slow_deps g) (hrcfk : reply_committed_fast_known g) (hb : bounds g)
+    (l1 : MachineRef) (hl1 : is_Replica l1 g) (k1 : tKey) (a1 : tAc)
+    (hac : (g.machines l1).fields.Replica_ac.get k1 = some a1)
+    (hq1 : qsize ≤ (a1.acks.card : Int))
+    (l2 : MachineRef) (hl2 : is_Replica l2 g) (k2 : tKey) (a : tRc)
+    (hrc : (g.machines l2).fields.Replica_rc.get k2 = some a)
+    (hq2 : qsize ≤ (a.acks.card : Int))
+    (hinst : k1.cid = k2.cid) (hlt : k1.bal < k2.bal)
+    (ih : ∀ (l : MachineRef) (k : tKey) (d : tAc), is_Replica l g → k.cid = k1.cid →
+      k1.bal < k.bal → k.bal < k2.bal → (g.machines l).fields.Replica_ac.get k = some d →
+      Same a1.cmd a1.deps d.cmd d.deps) :
+    (a.com = true ∨ a.acc = true) ∧ Same a1.cmd a1.deps a.vcmd a.vdeps := by
+  -- a replica of both quorums
+  have hsub1 : ∀ y, a1.acks.mem y = true → replicas.mem y = true :=
+    fun y hy => hacacks ⟨l1⟩ hl1 k1 a1 y hac hy
+  have hsub2 : ∀ y, a.acks.mem y = true → replicas.mem y = true :=
+    fun y hy => hrcacks ⟨l2⟩ hl2 k2 a y hrc hy
+  obtain ⟨y, hy1, hy2⟩ :=
+    PSet.quorum_intersect hsub1 hsub2 (by unfold qsize at hq1 hq2; have := hb.2.2.1; omega)
+  obtain ⟨e2, he2, hs2, hsnd2, hin2, hb2⟩ := hacr ⟨l1⟩ hl1 k1 a1 y hac hy1
+  obtain ⟨e1, he1, hs1, hsnd1, hin1, hb1⟩ := hrcr ⟨l2⟩ hl2 k2 a y hrc hy2
+  -- its answer reports its vote at `k1`, or a later one
+  have hg := hgap e1 he1 e2 he2 hs1 hs2 (hsnd1.trans hsnd2.symm)
+    (hin1.trans (hinst.symm.trans hin2.symm)) (by rw [hb2, hb1]; exact hlt)
+  rw [hb2] at hg
+  obtain ⟨hge, hni, hnp⟩ := hg
+  have hle := hbmax ⟨l2⟩ hl2 k2 a e1 he1 hrc hs1 (by rw [hsnd1]; exact hy2) hin1 hb1
+  have hk1b : k1.bal ≥ 0 := (haco ⟨l1⟩ hl1 k1 (mem_of_get hac)).1
+  have hca : a.com = true ∨ a.acc = true := by
+    by_cases h0 : a.bmax = 0
+    · have hab : (eRecoverOK_payload_of e1).abal = a.bmax := by omega
+      have hfl := hflags ⟨l2⟩ hl2 k2 a e1 he1 hrc hs1 (by rw [hsnd1]; exact hy2) hin1 hb1 hab
+      cases hph : (eRecoverOK_payload_of e1).phase with
+      | Initial => exact absurd hph hni
+      | PreAccepted => exact absurd hph hnp
+      | Accepted => exact Or.inr (hfl.2 hph)
+      | Committed => exact Or.inl (hfl.1 hph)
+    · cases hc : a.com with
+      | true => exact Or.inl rfl
+      | false => exact Or.inr (htop ⟨l2⟩ hl2 k2 a hrc h0 hc)
+  refine ⟨hca, ?_⟩
+  -- the answer the recovery keeps
+  have hvm := hvfrom ⟨l2⟩ hl2 k2 a hrc hca
+  obtain ⟨e3, he3, hs3, hsnd3, hin3, hb3⟩ := hrcr ⟨l2⟩ hl2 k2 a a.vfrom hrc hvm
+  obtain ⟨hab3, hc3, hcom3, hacc3⟩ := hv ⟨l2⟩ hl2 k2 a e3 he3 hrc hca hs3 hsnd3 hin3 hb3
+  have hd3 := hvd ⟨l2⟩ hl2 k2 a e3 he3 hrc hca hs3 hsnd3 hin3 hb3
+  have hsh3 := hshape e3 he3 hs3
+  have hbm : k1.bal ≤ a.bmax := by omega
+  -- the proposal at `bmax` has `a1`'s value
+  have hprop : ∀ (lw : MachineRef) (d : tAc), is_Replica lw g →
+      (g.machines lw).fields.Replica_ac.get
+        { cid := (eRecoverOK_payload_of e3).cid, bal := (eRecoverOK_payload_of e3).abal } =
+          some d →
+      Same a1.cmd a1.deps d.cmd d.deps := by
+    intro lw d hlw hd
+    by_cases hw : a.bmax = k1.bal
+    · have hk : ({ cid := (eRecoverOK_payload_of e3).cid,
+                   bal := (eRecoverOK_payload_of e3).abal } : tKey) = k1 := by
+        have h1 : (eRecoverOK_payload_of e3).cid = k1.cid := hin3.trans hinst.symm
+        have h2 : (eRecoverOK_payload_of e3).abal = k1.bal := by omega
+        rw [h1, h2]
+      rw [hk] at hd
+      have ho1 : l1 = leader k1.cid k1.bal := (haco ⟨l1⟩ hl1 k1 (mem_of_get hac)).2
+      have ho2 : lw = leader k1.cid k1.bal := (haco ⟨lw⟩ hlw k1 (mem_of_get hd)).2
+      rw [ho2, ← ho1, hac] at hd
+      cases hd
+      exact Same.rfl
+    · exact ih lw _ d hlw (hin3.trans hinst.symm)
+        (by show k1.bal < (eRecoverOK_payload_of e3).abal; omega)
+        (by show (eRecoverOK_payload_of e3).abal < k2.bal; rw [← hb3]; exact hsh3.2) hd
+  obtain ⟨lw, hlwd⟩ : ∃ lw, lw = leader (eRecoverOK_payload_of e3).cid
+      (eRecoverOK_payload_of e3).abal := ⟨_, rfl⟩
+  cases hc : a.com with
+  | true =>
+    have hph := hcom3 hc
+    have hlw : is_Replica lw g := (hkind lw).mp (hlwd ▸ hrcl e3 he3 hs3 hph)
+    cases hgd : (g.machines lw).fields.Replica_ac.get
+        { cid := (eRecoverOK_payload_of e3).cid, bal := (eRecoverOK_payload_of e3).abal } with
+    | some d =>
+      have hval := hrcs e3 he3 ⟨lw⟩ hlw d hs3 hph hgd
+      have hvald := hrcsd e3 he3 ⟨lw⟩ hlw d hs3 hph hgd
+      exact (hprop lw d hlw hgd).trans ⟨hval.2.trans hc3, fun x => (hvald x).trans (hd3 x)⟩
+    | none =>
+      -- committed on the fast path: but `l1` proposed at ballot 0
+      exfalso
+      have h0 := (hrcfk e3 he3 ⟨lw⟩ hlw hs3 hph hlwd (not_mem_of_get_none hgd)).1
+      have hk : ({ cid := (eRecoverOK_payload_of e3).cid,
+                   bal := (eRecoverOK_payload_of e3).abal } : tKey) = k1 := by
+        have h1 : (eRecoverOK_payload_of e3).cid = k1.cid := hin3.trans hinst.symm
+        have h2 : (eRecoverOK_payload_of e3).abal = k1.bal := by omega
+        rw [h1, h2]
+      have ho1 : l1 = leader k1.cid k1.bal := (haco ⟨l1⟩ hl1 k1 (mem_of_get hac)).2
+      have ho2 : lw = leader k1.cid k1.bal := by
+        rw [hlwd, hin3.trans hinst.symm]
+        have h2 : (eRecoverOK_payload_of e3).abal = k1.bal := by omega
+        rw [h2]
+      rw [hk, ho2, ← ho1, hac] at hgd
+      cases hgd
+  | false =>
+    have hph := hacc3 hc
+    have hlw : is_Replica lw g := (hkind lw).mp (hlwd ▸ hral e3 he3 hs3 hph)
+    have hmem := hrap e3 he3 ⟨lw⟩ hlw hs3 hph hlwd
+    obtain ⟨d, hd⟩ := get_of_mem hmem
+    have hval := hrav e3 he3 ⟨lw⟩ hlw d hs3 hph hd
+    have hvald := hravd e3 he3 ⟨lw⟩ hlw d hs3 hph hd
+    exact (hprop lw d hlw hd).trans ⟨hval.trans hc3, fun x => (hvald x).trans (hd3 x)⟩
+
+/-- The arguments of `slow_core` that are invariants. -/
+theorem slow_core' (g : GW) (hc : config g) (hsd : senders g) (hsz : sizes g) (ho : owners g)
+    (hrec : records g) (hacc : accepted g) (hpm : promises g) (hrcv : recovery g)
+    (hdec : decisions g) (hw : witnesses g)
+    (l1 : MachineRef) (hl1 : is_Replica l1 g) (k1 : tKey) (a1 : tAc)
+    (hac : (g.machines l1).fields.Replica_ac.get k1 = some a1)
+    (hq1 : qsize ≤ (a1.acks.card : Int))
+    (l2 : MachineRef) (hl2 : is_Replica l2 g) (k2 : tKey) (a : tRc)
+    (hrc : (g.machines l2).fields.Replica_rc.get k2 = some a)
+    (hq2 : qsize ≤ (a.acks.card : Int))
+    (hinst : k1.cid = k2.cid) (hlt : k1.bal < k2.bal)
+    (ih : ∀ (l : MachineRef) (k : tKey) (d : tAc), is_Replica l g → k.cid = k1.cid →
+      k1.bal < k.bal → k.bal < k2.bal → (g.machines l).fields.Replica_ac.get k = some d →
+      Same a1.cmd a1.deps d.cmd d.deps) :
+    (a.com = true ∨ a.acc = true) ∧ Same a1.cmd a1.deps a.vcmd a.vdeps :=
+  slow_core g (config.replicas_kind hc) (senders.ac_acks hsd) (senders.rc_acks hsd)
+    (owners.ac_owner ho) (witnesses.ac_replied hw) (witnesses.rc_replied hw)
+    (recovery.rc_bmax hrcv) (recovery.rc_flags hrcv) (recovery.rc_vfrom hrcv)
+    (recovery.rc_v hrcv) (recovery.rc_v_deps hrcv) (recovery.rc_top hrcv) (promises.vote_gap hpm)
+    (records.recok_abal hrec) (accepted.reply_accepted_leader hacc)
+    (accepted.reply_accepted_proposed hacc) (accepted.reply_accepted_value hacc)
+    (accepted.reply_accepted_deps hacc) (decisions.reply_committed_leader hdec)
+    (decisions.reply_committed_slow hdec) (decisions.reply_committed_slow_deps hdec)
+    (decisions.reply_committed_fast_known hdec) (sizes.bounds hsz)
+    l1 hl1 k1 a1 hac hq1 l2 hl2 k2 a hrc hq2 hinst hlt ih
+
+/-- The value `a1` that `l1` proposed at `k1` and a quorum accepted is the one every
+proposal above `k1` has. -/
+theorem commit_agrees (g : GW) (hc : config g) (hsd : senders g) (hsz : sizes g)
+    (ho : owners g) (hstg : stages g) (hrec : records g) (hacc : accepted g) (hpm : promises g)
+    (hrcv : recovery g) (hdec : decisions g) (hev : evidence g) (hw : witnesses g)
+    (l1 : MachineRef) (hl1 : is_Replica l1 g) (k1 : tKey) (a1 : tAc)
+    (hac : (g.machines l1).fields.Replica_ac.get k1 = some a1)
+    (hq1 : qsize ≤ (a1.acks.card : Int)) :
+    ∀ (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g → k2.cid = k1.cid →
+      k1.bal < k2.bal → (g.machines l2).fields.Replica_ac.get k2 = some a2 →
+      a1.cmd = a2.cmd ∧ a1.deps.Equiv a2.deps := by
+  intro l2 k2 a2 hl2 hin hlt ha2
+  suffices step : ∀ (n : Nat) (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g →
+      k2.cid = k1.cid → k1.bal < k2.bal → (k2.bal - k1.bal).toNat ≤ n →
+      (g.machines l2).fields.Replica_ac.get k2 = some a2 →
+      Same a1.cmd a1.deps a2.cmd a2.deps from
+    step _ l2 k2 a2 hl2 hin hlt (Nat.le_refl _) ha2
+  intro n
+  induction n with
+  | zero => intro l2 k2 a2 _ _ hlt hn _; omega
+  | succ n ih =>
+    intro l2 k2 a2 hl2 hin hlt hn ha2
+    have hk1b : k1.bal ≥ 0 := (owners.ac_owner ho ⟨l1⟩ hl1 k1 (mem_of_get hac)).1
+    have hne0 : k2.bal ≠ 0 := by omega
+    obtain ⟨a, ha⟩ := get_of_mem (owners.ac_recovery ho ⟨l2⟩ hl2 k2 (mem_of_get ha2) hne0)
+    have hst3 : a.stage = 3 := stages.ac_ended hstg ⟨l2⟩ hl2 k2 a ha (mem_of_get ha2)
+    have hq2 : qsize ≤ (a.acks.card : Int) :=
+      evidence.rc_quorum hev ⟨l2⟩ hl2 k2 a ha (by omega)
+    obtain ⟨hca, hs⟩ := slow_core' g hc hsd hsz ho hrec hacc hpm hrcv hdec hw l1 hl1 k1 a1 hac hq1
+      l2 hl2 k2 a ha hq2 hin.symm hlt
+      (fun l k d hl hk h1 h2 hd => ih l k d hl hk h1 (by omega) hd)
+    -- the recovery ended at line 54 or 55
+    have hcases := evidence.out_range hev ⟨l2⟩ hl2 k2 a ha hst3
+    by_cases h54 : a.out = 54
+    · obtain ⟨-, -, h1⟩ := evidence.out_54 hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h54
+      have h2 := evidence.out_54_deps hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h54
+      exact hs.trans ⟨h1.symm, fun x => (h2 x).symm⟩
+    by_cases h55 : a.out = 55
+    · obtain ⟨-, -, h1⟩ := evidence.out_55 hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h55
+      have h2 := evidence.out_55_deps hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h55
+      exact hs.trans ⟨h1.symm, fun x => (h2 x).symm⟩
+    exfalso
+    by_cases h56 : a.out = 56
+    · obtain ⟨h1, h2, -⟩ := evidence.out_56 hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h56
+      rcases hca with h | h
+      · rw [h1] at h; cases h
+      · rw [h2] at h; cases h
+    by_cases h80 : a.out = 80
+    · obtain ⟨h1, h2, -⟩ := evidence.out_80 hev ⟨l2⟩ hl2 k2 a a2 ha ha2 h80
+      rcases hca with h | h
+      · rw [h1] at h; cases h
+      · rw [h2] at h; cases h
+    obtain ⟨h1, h2, -⟩ := evidence.out_val hev ⟨l2⟩ hl2 k2 a ha hst3 h54 h55 h56 h80
+    rcases hca with h | h
+    · rw [h1] at h; cases h
+    · rw [h2] at h; cases h
+
+end EPaxos

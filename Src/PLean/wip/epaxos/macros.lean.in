@@ -1,0 +1,108 @@
+namespace EPaxos
+open PLean Std.WP
+
+/-! ## Obligations stated by hand
+
+A lemma's obligations assume the lemma and every lemma it is proved `using`. Normalising all
+of them for each goal of an obligation takes minutes, although most steps need none of the
+others and the rest one or two of their invariants. So the obligations of the lemmas proved
+`using` others are stated by hand, and each keeps what it needs.
+
+`lemma_step T using P₁ … proves I₁ … at ev => tac` is the obligation of the lemma `T`
+(proved `using P₁ …`, with invariants `I₁ …`) for a Replica's step on `ev`. `tac` runs with
+the obligation's hypotheses introduced as `g i src dst pl hF hE hInv hnet hlog hi hst`, and
+with the premise `hInv` taken apart as well: `hT : T g` and `h_Pⱼ : Pⱼ g`. `clear_premises`
+removes `hInv` and the `h_Pⱼ`, once the step has taken what it needs of them.
+`lemma_entry` is the same for a machine's entry, with `g m arg hF hE hInv`. `lemma_frame …
+at ev₁ ev₂ …` is for the steps on which `T` carries over on its own. -/
+
+open Lean Elab Tactic in
+/-- Remove the premise `hInv` and its parts `h_<lemma>` from the goal. -/
+elab "clear_premises" : tactic => liftMetaTactic fun g => g.withContext do
+  let ds := (← getLCtx).foldl (init := #[]) fun acc d => acc.push d
+  let mut g := g
+  for d in ds.reverse do
+    if !d.isImplementationDetail &&
+        (d.userName == `hInv || d.userName.toString.startsWith "h_") then
+      g ← g.clear d.fvarId
+  return [g]
+
+open Lean in
+/-- The name an identifier stands for, without the marks a macro's quotation adds to it. -/
+def plainName (i : Ident) : Name := i.getId.eraseMacroScopes
+
+open Lean in
+/-- `T g ∧ P₁ g ∧ …`, `PostInv "I₁" (I₁ g') ∧ …`, and the tactic that names the parts of
+`hInv`. -/
+def obligationParts (t : Ident) (ps invs : Array Ident) :
+    MacroM (TSyntax `term × TSyntax `term × TSyntax `tactic) := do
+  let all := (#[t] ++ ps).map fun p => mkIdent (plainName p)
+  let invs := invs.map fun p => mkIdent (plainName p)
+  let mut pre : TSyntax `term ← `($(all.back!) $(mkIdent `g))
+  for p in all.pop.reverse do
+    pre ← `($p $(mkIdent `g) ∧ $pre)
+  let mut post : TSyntax `term ←
+    `(PostInv $(Syntax.mkStrLit invs.back!.getId.toString) ($(invs.back!) $(mkIdent `g')))
+  for iv in invs.pop.reverse do
+    post ← `(PostInv $(Syntax.mkStrLit iv.getId.toString) ($iv $(mkIdent `g')) ∧ $post)
+  let names : Array (TSyntax `term) :=
+    #[⟨mkIdent `hT⟩] ++ ps.map fun p => ⟨mkIdent (Name.mkSimple ("h_" ++ (plainName p).toString))⟩
+  let parts ← if ps.isEmpty then `(tactic| have $(mkIdent `hT) := $(mkIdent `hInv))
+    else `(tactic| have ⟨$names,*⟩ := $(mkIdent `hInv))
+  return (pre, post, parts)
+
+open Lean in
+set_option hygiene false in
+scoped macro "lemma_step " t:ident " using " ps:ident* " proves " invs:ident* " at " ev:ident
+    " => " tac:tacticSeq : command => do
+  let n := plainName ev
+  let (pre, post, parts) ← obligationParts t ps invs
+  `(set_option maxHeartbeats 8000000 in
+    @[pverifyProof] theorem
+        $(mkIdent (`Replica.Run ++ n.appendAfter ("_correct_" ++ (plainName t).toString))) :
+      ∀ (g : GW) (i : Nat) (src dst : MachineRef) (pl : $(mkIdent (n.appendAfter "_payload"))),
+        Framework g → g.error = none → $pre →
+        g.net i = some { src := src, dst := dst, ev := $(mkIdent (`E ++ n)) pl } →
+        g.log i = some { src := src, dst := dst, ev := $(mkIdent (`E ++ n)) pl } →
+        i < g.clock → (g.machines dst).state = some S.Replica_Run →
+        (g.machines dst).pending = none → (g.machines dst).waiting = none →
+        (g.machines dst).halted = false →
+        RunPost (fun g' ↦ $post) (GWorld.consume g i) dst (g.machines dst)
+          ($(mkIdent (`Replica.Run ++ n.appendAfter "_handler")) pl) := by
+      intro g i src dst pl hF hE hInv hnet hlog hi hst
+      $parts:tactic
+      ($tac))
+
+open Lean in
+set_option hygiene false in
+scoped macro "lemma_entry " t:ident " using " ps:ident* " proves " invs:ident* " at " mach:ident
+    " => " tac:tacticSeq : command => do
+  let m := plainName mach
+  let (pre, post, parts) ← obligationParts t ps invs
+  `(set_option maxHeartbeats 8000000 in
+    @[pverifyProof] theorem
+        $(mkIdent (m ++ `Run ++ Name.mkSimple ("entry_correct_" ++ (plainName t).toString))) :
+      ∀ (g : GW) (m : MachineRef) (arg : G),
+        Framework g → g.error = none → $pre →
+        (g.machines m).state = some $(mkIdent (`S ++ m.appendAfter "_Run")) →
+        (g.machines m).pending = some arg → (g.machines m).halted = false →
+        RunPost (fun g' ↦ $post) g m { g.machines m with pending := none }
+          ($(mkIdent (m ++ `Run ++ `entry)) arg) := by
+      intro g m arg hF hE hInv
+      $parts:tactic
+      ($tac))
+
+open Lean in
+/-- The steps on which the lemma carries over on its own, and the two entries. -/
+scoped macro "lemma_frame " t:ident " using " ps:ident* " proves " invs:ident* " at " evs:ident*
+    : command => do
+  let mut cmds : Array (TSyntax `command) := #[]
+  for ev in evs do
+    cmds := cmds.push (← `(lemma_step $t using $ps* proves $invs* at $ev =>
+      clear_premises
+      pverify_auto))
+  for m in #[`Replica, `Env] do
+    cmds := cmds.push (← `(lemma_entry $t using $ps* proves $invs* at $(mkIdent m) =>
+      clear_premises
+      pverify_auto))
+  return ⟨mkNullNode cmds⟩

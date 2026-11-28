@@ -1,0 +1,263 @@
+
+namespace EPaxos
+open PLean Std.WP
+
+/-! ## Conditionals -/
+
+theorem if_pos' {α : Type} {p : Prop} [Decidable p] (h : p) {a b : α} :
+    (if p then a else b) = a := by simp [h]
+
+theorem if_neg' {α : Type} {p : Prop} [Decidable p] (h : ¬ p) {a b : α} :
+    (if p then a else b) = b := by simp [h]
+
+/-! ## Sets, maps and folds -/
+
+section Sets
+variable {T : Type} [DecidableEq T]
+
+theorem mem_add_iff (s : PSet T) (x y : T) : y ∈ s.add x ↔ y = x ∨ y ∈ s := by
+  show (s.add x).mem y = true ↔ y = x ∨ s.mem y = true
+  simp [PSet.mem_add]
+
+theorem mem_foldl_add (l : List T) (a : PSet T) (x : T) :
+    x ∈ l.foldl (fun acc y => acc.add y) a ↔ x ∈ a ∨ x ∈ l := by
+  induction l generalizing a with
+  | nil => simp
+  | cons h t ih =>
+    rw [List.foldl_cons, ih, mem_add_iff, List.mem_cons]
+    constructor
+    · rintro ((rfl | h1) | h2)
+      · exact Or.inr (Or.inl rfl)
+      · exact Or.inl h1
+      · exact Or.inr (Or.inr h2)
+    · rintro (h1 | rfl | h2)
+      · exact Or.inl (Or.inr h1)
+      · exact Or.inl (Or.inl rfl)
+      · exact Or.inr h2
+
+theorem mem_support_iff (s : PSet T) (x : T) : x ∈ s.support ↔ x ∈ s := PSet.mem_support s x
+
+omit [DecidableEq T] in
+theorem length_filter_add (l : List T) (f : T → Bool) :
+    (l.filter f).length + (l.filter fun x => !f x).length = l.length := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => cases h : f a <;> simp [h] <;> omega
+
+/-- Two subsets of `u` share at least what their sizes exceed `u`'s by. -/
+theorem card_inter_ge {s t u p : PSet T} (hs : ∀ y, y ∈ s → y ∈ u) (ht : ∀ y, y ∈ t → y ∈ u)
+    (hp : ∀ y, y ∈ s → y ∈ t → y ∈ p) : s.card + t.card ≤ u.card + p.card := by
+  have hA : (s.support.filter fun y => !t.mem y).length + t.card ≤ u.card := by
+    have hnd : ((s.support.filter fun y => !t.mem y) ++ t.support).Nodup := by
+      refine List.nodup_append.mpr ⟨(PSet.nodup_support s).filter _, PSet.nodup_support t, ?_⟩
+      intro a ha b hb hab
+      subst hab
+      have h1 := (List.mem_filter.mp ha).2
+      have h2 := (PSet.mem_support t a).mp hb
+      simp [h2] at h1
+    have := PSet.length_le_of_nodup_subset hnd fun y hy => by
+      rcases List.mem_append.mp hy with h | h
+      · exact (PSet.mem_support u y).mpr (hs y ((PSet.mem_support s y).mp (List.mem_filter.mp h).1))
+      · exact (PSet.mem_support u y).mpr (ht y ((PSet.mem_support t y).mp h))
+    simpa [PSet.card, List.length_append] using this
+  have hB : (s.support.filter fun y => t.mem y).length ≤ p.card := by
+    refine PSet.length_le_of_nodup_subset ((PSet.nodup_support s).filter _) fun y hy => ?_
+    have h := List.mem_filter.mp hy
+    exact (PSet.mem_support p y).mpr (hp y ((PSet.mem_support s y).mp h.1) h.2)
+  have := length_filter_add s.support (fun y => t.mem y)
+  unfold PSet.card at *
+  omega
+
+theorem card_add_of_not_mem (s : PSet T) (x : T) (h : ¬ x ∈ s) : (s.add x).card = s.card + 1 := by
+  have hx : s.mem x = false := by
+    cases hm : s.mem x with
+    | false => rfl
+    | true => exact absurd hm h
+  rw [PSet.card_add]; simp [hx]
+
+end Sets
+
+section Maps
+variable {K V : Type} [DecidableEq K]
+
+theorem mem_of_get {m : PMap K V} {k : K} {v : V} (h : m.get k = some v) : k ∈ m := by
+  show (m.get k).isSome = true
+  rw [h]; rfl
+
+theorem get_of_mem {m : PMap K V} {k : K} (h : k ∈ m) : ∃ v, m.get k = some v :=
+  Option.isSome_iff_exists.mp h
+
+theorem not_mem_of_get_none {m : PMap K V} {k : K} (h : m.get k = none) : ¬ k ∈ m := by
+  intro hm
+  obtain ⟨v, hv⟩ := get_of_mem hm
+  rw [h] at hv; cases hv
+
+theorem get_none_of_not_mem {m : PMap K V} {k : K} (h : ¬ k ∈ m) : m.get k = none := by
+  cases hg : m.get k with
+  | none => rfl
+  | some v => exact absurd (mem_of_get hg) h
+
+end Maps
+
+theorem unionOf_mem (a b : PSet tId) (x : tId) : x ∈ unionOf a b ↔ x ∈ a ∨ x ∈ b := by
+  unfold unionOf
+  rw [mem_foldl_add, mem_support_iff]
+
+theorem unionInv_mem (a b : PSet tInv) (y : tInv) : y ∈ unionInv a b ↔ y ∈ a ∨ y ∈ b := by
+  unfold unionInv
+  rw [mem_foldl_add, mem_support_iff]
+
+/-- Membership in a fold whose step adds to the set, for an element `a`, the items `P a`
+holds of. (The folds of the model are stated through their step: a `match` written again here
+would not be the model's.) -/
+theorem mem_foldl_step {α T : Type} [DecidableEq T] (f : PSet T → α → PSet T)
+    (P : α → T → Prop) (hf : ∀ acc a x, x ∈ f acc a ↔ x ∈ acc ∨ P a x)
+    (l : List α) (init : PSet T) (x : T) :
+    x ∈ l.foldl f init ↔ x ∈ init ∨ ∃ a, a ∈ l ∧ P a x := by
+  induction l generalizing init with
+  | nil => simp
+  | cons h t ih =>
+    rw [List.foldl_cons, ih, hf]
+    constructor
+    · rintro ((h1 | h1) | ⟨a, ha, hp⟩)
+      · exact Or.inl h1
+      · exact Or.inr ⟨h, List.mem_cons.mpr (Or.inl rfl), h1⟩
+      · exact Or.inr ⟨a, List.mem_cons.mpr (Or.inr ha), hp⟩
+    · rintro (h1 | ⟨a, ha, hp⟩)
+      · exact Or.inl (Or.inl h1)
+      · rcases List.mem_cons.mp ha with rfl | ha
+        · exact Or.inl (Or.inr hp)
+        · exact Or.inr ⟨a, ha, hp⟩
+
+/-- The same in one direction, for a property of the items alone. -/
+theorem mem_foldl_sub {α T : Type} [DecidableEq T] (f : PSet T → α → PSet T) (P : T → Prop)
+    (hf : ∀ acc a y, y ∈ f acc a → y ∈ acc ∨ P y) (l : List α) (init : PSet T) (y : T) :
+    y ∈ l.foldl f init → y ∈ init ∨ P y := by
+  induction l generalizing init with
+  | nil => intro h; exact Or.inl h
+  | cons h t ih =>
+    rw [List.foldl_cons]
+    intro hy
+    rcases ih _ hy with h1 | h2
+    · exact hf _ _ _ h1
+    · exact Or.inr h2
+
+/-- A command the replica knows, whose payload conflicts with `c`, is among `conflictIds`. -/
+theorem conflictIds_mem (m : PMap tId tRec) (c : Int) (x : tId) (r : tRec)
+    (hr : m.get x = some r) (hc : conflicts r.cmd c = true) : x ∈ conflictIds m c := by
+  unfold conflictIds
+  rw [mem_foldl_step _ (fun a y => y = a ∧ ∃ r, m.get a = some r ∧ conflicts r.cmd c = true)]
+  · refine Or.inr ⟨x, ?_, rfl, r, hr, hc⟩
+    rw [mem_support_iff]
+    show m.keySet.mem x = true
+    rw [PMap.mem_keySet, hr]; rfl
+  · intro acc a y
+    cases hg : m.get a with
+    | none => simp
+    | some r0 =>
+      by_cases hc0 : conflicts r0.cmd c = true
+      · simp only [hc0, ↓reduceIte, mem_add_iff, Option.some.injEq, exists_eq_left', and_true]
+        exact or_comm
+      · simp [hc0]
+
+/-- The entry line 86 makes of a command `x` with record `r`, if any. -/
+def invEntry (i : tId) (c : Int) (d : PSet tId) (x : tId) (r : tRec) : Prop :=
+  x ≠ i ∧ ¬ x ∈ d ∧
+    if r.phase = tPhase.Committed then r.cmd ≠ 1 ∧ ¬ i ∈ r.dep ∧ conflicts c r.cmd = true
+    else r.initCmd ≠ 0 ∧ ¬ i ∈ r.initDep ∧ conflicts c r.initCmd = true
+
+instance (i : tId) (c : Int) (d : PSet tId) (x : tId) (r : tRec) :
+    Decidable (invEntry i c d x r) := by
+  unfold invEntry; infer_instance
+
+theorem ite_pos_mem {T : Type} [DecidableEq T] {p : Prop} [Decidable p] {a b : PSet T} {y : T}
+    (hp : p) (hm : y ∈ (if p then a else b)) : y ∈ a := by
+  rwa [ite_eq_left_of_eq_true _ _ (eq_true hp)] at hm
+
+theorem ite_neg_mem {T : Type} [DecidableEq T] {p : Prop} [Decidable p] {a b : PSet T} {y : T}
+    (hp : ¬ p) (hm : y ∈ (if p then a else b)) : y ∈ b := by
+  rwa [ite_eq_right_of_eq_false _ _ (eq_false hp)] at hm
+
+theorem invalidators_spec (m : PMap tId tRec) (i : tId) (c : Int) (d : PSet tId) (y : tInv)
+    (hy : y ∈ invalidators m i c d) :
+    ∃ r, m.get y.cid = some r ∧ invEntry i c d y.cid r ∧
+      y.com = decide (r.phase = tPhase.Committed) ∧ y.bal = r.abal := by
+  unfold invalidators at hy
+  refine Or.elim (mem_foldl_sub _ (fun y => ∃ r, m.get y.cid = some r ∧ invEntry i c d y.cid r ∧
+      y.com = decide (r.phase = tPhase.Committed) ∧ y.bal = r.abal) ?_ _ _ y hy)
+    (fun h => absurd h (by simp [PSet.mem_iff])) id
+  intro acc a y h1
+  cases hg : m.get a with
+  | none => rw [hg] at h1; exact Or.inl h1
+  | some r0 =>
+    rw [hg] at h1
+    dsimp only at h1
+    by_cases hc0 : invEntry i c d a r0
+    · have h1' := ite_pos_mem hc0 h1
+      rcases (mem_add_iff _ _ _).mp h1' with rfl | h1'
+      · exact Or.inr ⟨r0, hg, hc0, rfl, rfl⟩
+      · exact Or.inl h1'
+    · exact Or.inl (ite_neg_mem hc0 h1)
+
+/-! ## The facts that do not depend on the state -/
+
+@[pverifyProof] theorem base_leaders :
+    ∀ (g : GW), InitConditions g →
+      PostInv "leader_zero" (leader_zero g) ∧ PostInv "leader_owner" (leader_owner g) := by
+  intro g _
+  refine ⟨?_, ?_⟩
+  · show leader_zero g
+    intro i; simp [leader]
+  · show leader_owner g
+    intro i b hb; simp [leader, hb]
+
+@[pverifyProof] theorem base_conflict_facts :
+    ∀ (g : GW), InitConditions g →
+      PostInv "conflicts_bot" (conflicts_bot g) ∧
+        PostInv "conflicts_nop" (conflicts_nop g) ∧
+          PostInv "conflicts_symm" (conflicts_symm g) := by
+  intro g _
+  refine ⟨?_, ?_, ?_⟩
+  · show conflicts_bot g
+    intro c; simp [conflicts]
+  · show conflicts_nop g
+    intro c hc; simp [conflicts, hc]
+  · show conflicts_symm g
+    intro a b
+    simp only [conflicts]
+    by_cases ha : a = 0 <;> by_cases hb : b = 0 <;> by_cases ha1 : a = 1 <;>
+      by_cases hb1 : b = 1 <;> simp [ha, hb, ha1, hb1, Bool.or_comm]
+
+@[pverifyProof] theorem base_set_facts :
+    ∀ (g : GW), InitConditions g →
+      PostInv "conflict_ids" (conflict_ids g) ∧
+        PostInv "invalidators_known" (invalidators_known g) ∧
+          PostInv "invalidators_sound" (invalidators_sound g) := by
+  intro g _
+  refine ⟨?_, ?_, ?_⟩
+  · show conflict_ids g
+    intro m c x r hr hc
+    exact conflictIds_mem m c x r hr hc
+  · show invalidators_known g
+    intro m i c d y hy
+    obtain ⟨r, hr, -⟩ := invalidators_spec m i c d y hy
+    exact mem_of_get hr
+  · show invalidators_sound g
+    intro m i c d y r hy hr
+    obtain ⟨r', hr', hent, hcom, hbal⟩ := invalidators_spec m i c d y hy
+    have hrr : r' = r := by
+      have : m.get y.cid = some r := hr
+      rw [hr'] at this; exact Option.some.inj this
+    subst hrr
+    obtain ⟨h1, h2, h3⟩ := hent
+    refine ⟨h1, h2, hbal, ?_, ?_⟩
+    · intro hc
+      rw [hcom, decide_eq_true_eq] at hc
+      rw [ite_eq_left_of_eq_true _ _ (eq_true hc)] at h3
+      exact ⟨hc, h3⟩
+    · intro hc
+      rw [hcom, decide_eq_false_iff_not] at hc
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hc)] at h3
+      exact ⟨hc, h3⟩
+
+end EPaxos

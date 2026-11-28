@@ -1,0 +1,12 @@
+witnesses_step eValidateOK =>
+  have hu : ∀ (a : tRc) (y : tInv), y ∈ unionInv a.inv pl.inv ↔ y ∈ a.inv ∨ y ∈ pl.inv :=
+    fun a y => unionInv_mem _ _ _
+  clear_premises
+  pverify_auto
+
+witnesses_step ePreAccept =>
+  clear_premises
+  pverify_auto
+  all_goals
+    (apply pre_voted_after_preaccept g dst pl.sender pl.cid _ (by assumption) (by assumption)
+      <;> assumption)

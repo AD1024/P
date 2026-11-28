@@ -1,0 +1,290 @@
+
+namespace EPaxos
+open PLean Std.WP
+
+/-! ## The steps that propose or decide
+
+Their obligations for `safety` are proved from the lemmas above; the solver is left the
+bookkeeping. -/
+
+/-- Lines 34–36: a quorum accepted the replica's proposal. -/
+theorem decide_accept_key (g : GW) (H : Inv g) (hS : safety g) (dst : MachineRef)
+    (hdst : is_Replica dst g) (id : tId) (r : tRec) (a1 : tAc)
+    (hr : (g.machines dst).fields.Replica_st.get id = some r)
+    (ha1 : (g.machines dst).fields.Replica_ac.get { cid := id, bal := r.bal } = some a1)
+    (hph : r.phase = tPhase.Accepted) (hnd : a1.done = false)
+    (hq : qsize ≤ (a1.acks.card : Int)) :
+    (∀ (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g →
+      (g.machines l2).fields.Replica_ac.get k2 = some a2 → k2.cid = id → r.bal < k2.bal →
+      a1.cmd = a2.cmd ∧ a1.deps.Equiv a2.deps) ∧
+    (∀ (q : MachineRef) (r2 : tRec), is_Replica q g →
+      (g.machines q).fields.Replica_st.get id = some r2 → r2.phase = tPhase.Committed →
+      r2.cmd = r.cmd ∧ r2.dep.Equiv r.dep) := by
+  have hagree := commit_agrees g H.hc H.hsd H.hsz H.ho H.hstg H.hrec H.hacc H.hpm H.hrcv H.hdec H.hev H.hw
+    dst hdst _ a1 ha1 hq
+  -- the replica's record has what it proposed
+  have hown := votes.own_vote H.hvt ⟨dst⟩ hdst { cid := id, bal := r.bal } r (mem_of_get ha1)
+    hr rfl
+  have hval := accepted.accepted_value H.hacc ⟨dst⟩ hdst ⟨dst⟩ hdst id r a1 hr hph
+    (by rw [hown.1]; exact ha1)
+  have hvald := accepted.accepted_deps H.hacc ⟨dst⟩ hdst ⟨dst⟩ hdst id r a1 hr hph
+    (by rw [hown.1]; exact ha1)
+  refine ⟨fun l2 k2 a2 hl2 ha2 hk2 hlt => hagree l2 k2 a2 hl2 hk2 hlt ha2, ?_⟩
+  intro q r2 hq2 hr2 hc2
+  obtain ⟨lv, hlvd⟩ : ∃ lv, lv = leader id r2.abal := ⟨_, rfl⟩
+  have hlv : is_Replica lv g := (config.replicas_kind H.hc _).mp (hlvd ▸ decisions.committed_leader H.hdec ⟨q⟩ hq2 id r2 hr2 hc2)
+  have hsame : Same a1.cmd a1.deps r2.cmd r2.dep := by
+    cases hgd : (g.machines lv).fields.Replica_ac.get { cid := id, bal := r2.abal } with
+    | some d2 =>
+      have hv := decisions.committed_slow H.hdec ⟨q⟩ hq2 ⟨lv⟩ hlv id r2 d2 hr2 hc2 hgd
+      have hvd := decisions.committed_slow_deps H.hdec ⟨q⟩ hq2 ⟨lv⟩ hlv id r2 d2 hr2 hc2 hgd
+      refine Same.trans ?_ ⟨hv.2, hvd⟩
+      rcases Int.lt_trichotomy r2.abal r.bal with h | h | h
+      · exact Same.symm (safety.decided_proposed hS ⟨lv⟩ hlv ⟨dst⟩ hdst _ _ d2 a1 hgd hv.1 ha1
+          rfl h)
+      · -- the same proposal, which is not decided yet
+        exfalso
+        have ho1 := (owners.ac_owner H.ho ⟨dst⟩ hdst _ (mem_of_get ha1)).2
+        have ho2 := (owners.ac_owner H.ho ⟨lv⟩ hlv _ (mem_of_get hgd)).2
+        rw [h] at hgd ho2
+        have : lv = dst := ho2.trans ho1.symm
+        rw [this, ha1] at hgd
+        cases hgd
+        rw [hnd] at hv
+        cases hv.1
+      · exact hagree lv { cid := id, bal := r2.abal } d2 hlv rfl h hgd
+    | none =>
+      obtain ⟨h0, hmem⟩ := decisions.committed_fast_known H.hdec ⟨q⟩ hq2 ⟨lv⟩ hlv id r2 hr2 hc2
+        hlvd (not_mem_of_get_none hgd)
+      obtain ⟨f, hf⟩ := get_of_mem hmem
+      have hv := decisions.committed_fast H.hdec ⟨q⟩ hq2 ⟨lv⟩ hlv id r2 f hr2 hc2
+        (not_mem_of_get_none hgd) h0 hf
+      have hvd := decisions.committed_fast_deps H.hdec ⟨q⟩ hq2 ⟨lv⟩ hlv id r2 f hr2 hc2
+        (not_mem_of_get_none hgd) h0 hf
+      have := safety.fast_proposed hS ⟨lv⟩ hlv ⟨dst⟩ hdst id _ f a1 hf hv.1 ha1 rfl
+      exact (Same.symm ⟨this.1, this.2⟩).trans ⟨hv.2, hvd⟩
+  exact ⟨(hsame.1.symm.trans hval), fun x => ((hsame.2 x).symm.trans (hvald x))⟩
+
+/-- Lines 19–25: the fast path, or the slow path. -/
+theorem decide_preaccept_key (g : GW) (H : Inv g) (_hS : safety g) (dst : MachineRef)
+    (hdst : is_Replica dst g) (id : tId) (a : tPa) (r : tRec)
+    (ha : (g.machines dst).fields.Replica_pa.get id = some a)
+    (hr : (g.machines dst).fields.Replica_st.get id = some r)
+    (hnd : a.done = false) (hb : r.bal = 0) (hph : r.phase = tPhase.PreAccepted) :
+    (r.cmd = a.cmd ∧ r.initDep.Equiv a.deps) ∧
+    (∀ (l1 : MachineRef) (k1 : tKey), is_Replica l1 g →
+      k1 ∈ (g.machines l1).fields.Replica_ac → k1.bal ≥ 0) ∧
+    (∀ (l1 : MachineRef) (f : tPa), is_Replica l1 g →
+      (g.machines l1).fields.Replica_pa.get id = some f → f.fast = false) ∧
+    (fsize ≤ (a.eqs.card : Int) →
+      (∀ (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g →
+        (g.machines l2).fields.Replica_ac.get k2 = some a2 → k2.cid = id →
+        a.cmd = a2.cmd ∧ a.deps.Equiv a2.deps) ∧
+      (∀ (q : MachineRef) (r2 : tRec), is_Replica q g →
+        (g.machines q).fields.Replica_st.get id = some r2 → r2.phase = tPhase.Committed →
+        r2.cmd = a.cmd ∧ r2.dep.Equiv a.deps)) := by
+  have hnofast : ∀ (l1 : MachineRef) (f : tPa), is_Replica l1 g →
+      (g.machines l1).fields.Replica_pa.get id = some f → f.fast = false := by
+    intro l1 f hl1 hf
+    have ho1 := owners.pa_owner H.ho ⟨l1⟩ hl1 id (mem_of_get hf)
+    have ho2 := owners.pa_owner H.ho ⟨dst⟩ hdst id (mem_of_get ha)
+    have : l1 = dst := ho1.trans ho2.symm
+    rw [this, ha] at hf
+    cases hf
+    cases hfa : a.fast with
+    | false => rfl
+    | true =>
+      have := stages.fast_done H.hstg ⟨dst⟩ hdst id a ha hfa
+      rw [hnd] at this; cases this
+  refine ⟨?_, ?_, hnofast, ?_⟩
+  · -- the replica's record has its command
+    obtain ⟨h1, -⟩ := records.rec_pre H.hrec ⟨dst⟩ hdst id r hr hph
+    have h3 := records.rec_seen H.hrec ⟨dst⟩ hdst id r hr (by rw [hph]; decide)
+    have hv := initial.init_value H.hini ⟨dst⟩ hdst ⟨dst⟩ hdst id r a hr (by rw [← h1]; exact h3) ha
+    have hvd := initial.init_deps H.hini ⟨dst⟩ hdst ⟨dst⟩ hdst id r a hr (by rw [← h1]; exact h3) ha
+    exact ⟨h1.trans hv, hvd⟩
+  · intro l1 k1 hl1 hk1
+    exact (owners.ac_owner H.ho ⟨l1⟩ hl1 k1 hk1).1
+  · intro hF
+    -- the replica has not answered a `Recover` of its command
+    have hL : ∀ (e : Msg E), is_eRecoverOK e → sent e g →
+        (eRecoverOK_payload_of e).sender = dst → (eRecoverOK_payload_of e).cid = id →
+        (eRecoverOK_payload_of e).phase ≠ tPhase.Initial ∧
+          (eRecoverOK_payload_of e).phase ≠ tPhase.PreAccepted := by
+      intro e he hs hsnd hcid
+      exfalso
+      have h1 := promises.promise_recorded H.hpm e he ⟨dst⟩ hdst r hs hsnd (by rw [hcid]; exact hr)
+      have h2 := records.recok_abal H.hrec e he hs
+      omega
+    have hns : ¬ (a.done = true ∧ a.fast = false) := fun h => by
+      rw [hnd] at h; cases h.1
+    have hagree := fast_agrees g H dst hdst id a ha hF hL hns
+    refine ⟨fun l2 k2 a2 hl2 ha2 hk2 => hagree l2 k2 a2 hl2 hk2 ha2, ?_⟩
+    intro q r2 hq hr2 hc2
+    obtain ⟨lv, hlvd⟩ : ∃ lv, lv = leader id r2.abal := ⟨_, rfl⟩
+    have hlv : is_Replica lv g := (config.replicas_kind H.hc _).mp (hlvd ▸ decisions.committed_leader H.hdec ⟨q⟩ hq id r2 hr2 hc2)
+    cases hgd : (g.machines lv).fields.Replica_ac.get { cid := id, bal := r2.abal } with
+    | some d2 =>
+      have hv := decisions.committed_slow H.hdec ⟨q⟩ hq ⟨lv⟩ hlv id r2 d2 hr2 hc2 hgd
+      have hvd := decisions.committed_slow_deps H.hdec ⟨q⟩ hq ⟨lv⟩ hlv id r2 d2 hr2 hc2 hgd
+      have := hagree lv _ d2 hlv rfl hgd
+      exact ⟨hv.2.symm.trans this.1.symm, fun x => ((hvd x).symm.trans (this.2 x).symm)⟩
+    | none =>
+      exfalso
+      obtain ⟨h0, hmem⟩ := decisions.committed_fast_known H.hdec ⟨q⟩ hq ⟨lv⟩ hlv id r2 hr2 hc2
+        hlvd (not_mem_of_get_none hgd)
+      obtain ⟨f, hf⟩ := get_of_mem hmem
+      have hv := decisions.committed_fast H.hdec ⟨q⟩ hq ⟨lv⟩ hlv id r2 f hr2 hc2
+        (not_mem_of_get_none hgd) h0 hf
+      have hvd := decisions.committed_fast_deps H.hdec ⟨q⟩ hq ⟨lv⟩ hlv id r2 f hr2 hc2
+        (not_mem_of_get_none hgd) h0 hf
+      have := hnofast lv f hlv hf
+      rw [hv.1] at this; cases this
+
+/-- Lines 50–56 and 80: a recovery that heard from a quorum. -/
+theorem decide_recover_key (g : GW) (H : Inv g) (hS : safety g) (dst : MachineRef)
+    (hdst : is_Replica dst g) (id : tId) (r : tRec) (a : tRc)
+    (_hr : (g.machines dst).fields.Replica_st.get id = some r)
+    (ha : (g.machines dst).fields.Replica_rc.get { cid := id, bal := r.bal } = some a)
+    (hq : qsize ≤ (a.acks.card : Int)) :
+    (∀ (l1 : MachineRef) (k1 : tKey) (a1 : tAc), is_Replica l1 g →
+      (g.machines l1).fields.Replica_ac.get k1 = some a1 → a1.done = true → k1.cid = id →
+      k1.bal < r.bal → SafeAt a a1.cmd a1.deps) ∧
+    (∀ (l1 : MachineRef) (f : tPa), is_Replica l1 g →
+      (g.machines l1).fields.Replica_pa.get id = some f → f.fast = true →
+      SafeAt a f.cmd f.deps) ∧
+    (a.com = true →
+      (∀ (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g →
+        (g.machines l2).fields.Replica_ac.get k2 = some a2 → k2.cid = id → r.bal < k2.bal →
+        a.vcmd = a2.cmd ∧ a.vdeps.Equiv a2.deps) ∧
+      (∀ (q : MachineRef) (r2 : tRec), is_Replica q g →
+        (g.machines q).fields.Replica_st.get id = some r2 → r2.phase = tPhase.Committed →
+        r2.cmd = a.vcmd ∧ r2.dep.Equiv a.vdeps)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro l1 k1 a1 hl1 ha1 hd1 hk1 hlt
+    exact recover_decided g H hS l1 hl1 k1 a1 ha1 hd1 dst hdst _ a ha hq hk1 hlt
+  · intro l1 f hl1 hf hfast
+    exact recover_fast g H hS l1 hl1 id f hf hfast dst hdst _ a ha hq rfl
+  · intro hcom
+    have hvm := recovery.rc_vfrom H.hrcv ⟨dst⟩ hdst _ a ha (Or.inl hcom)
+    obtain ⟨e3, he3, hs3, hsnd3, hin3, hb3⟩ :=
+      witnesses.rc_replied H.hw ⟨dst⟩ hdst _ a a.vfrom ha hvm
+    obtain ⟨-, hc3, hcom3, -⟩ :=
+      recovery.rc_v H.hrcv ⟨dst⟩ hdst _ a e3 he3 ha (Or.inl hcom) hs3 hsnd3 hin3 hb3
+    have hd3 := recovery.rc_v_deps H.hrcv ⟨dst⟩ hdst _ a e3 he3 ha (Or.inl hcom) hs3 hsnd3 hin3 hb3
+    have hsh := records.recok_abal H.hrec e3 he3 hs3
+    obtain ⟨hA, hB⟩ := reply_committed_agree g H hS e3 he3 hs3 (hcom3 hcom)
+    have hin3' : (eRecoverOK_payload_of e3).cid = id := hin3
+    have hb3' : (eRecoverOK_payload_of e3).ballot = r.bal := hb3
+    refine ⟨fun l2 k2 a2 hl2 ha2 hk2 hlt => ?_, fun q r2 hq2 hr2 hc2 => ?_⟩
+    · obtain ⟨h1, h2⟩ := hA l2 k2 a2 hl2 ha2 (hk2.trans hin3'.symm) (by omega)
+      exact ⟨hc3.symm.trans h1, fun x => ((hd3 x).symm.trans (h2 x))⟩
+    · obtain ⟨h1, h2⟩ := hB q r2 hq2 (by rw [hin3']; exact hr2) hc2
+      exact ⟨h1.trans hc3, fun x => ((h2 x).trans (hd3 x))⟩
+
+/-- Lines 61–79: a recovery past line 57. -/
+theorem validating_key (g : GW) (H : Inv g) (hS : safety g) (dst : MachineRef)
+    (hdst : is_Replica dst g) (id : tId) (r : tRec) (a : tRc)
+    (_hr : (g.machines dst).fields.Replica_st.get id = some r)
+    (ha : (g.machines dst).fields.Replica_rc.get { cid := id, bal := r.bal } = some a)
+    (hst : a.stage = 1 ∨ a.stage = 2) :
+    (∀ (l1 : MachineRef) (k1 : tKey) (a1 : tAc), is_Replica l1 g →
+      (g.machines l1).fields.Replica_ac.get k1 = some a1 → a1.done = true → k1.cid = id →
+      k1.bal < r.bal → ValidFacts g dst id a a1.cmd a1.deps) ∧
+    (∀ (l1 : MachineRef) (f : tPa), is_Replica l1 g →
+      (g.machines l1).fields.Replica_pa.get id = some f → f.fast = true →
+      ValidFacts g dst id a f.cmd f.deps) ∧
+    (a.late = true → a.lphase = tPhase.Committed →
+      (∀ (l2 : MachineRef) (k2 : tKey) (a2 : tAc), is_Replica l2 g →
+        (g.machines l2).fields.Replica_ac.get k2 = some a2 → k2.cid = id → r.bal < k2.bal →
+        a.lcmd = a2.cmd ∧ a.ldeps.Equiv a2.deps) ∧
+      (∀ (q : MachineRef) (r2 : tRec), is_Replica q g →
+        (g.machines q).fields.Replica_st.get id = some r2 → r2.phase = tPhase.Committed →
+        r2.cmd = a.lcmd ∧ r2.dep.Equiv a.ldeps)) := by
+  obtain ⟨hcom, hacc, -, -, -⟩ := evidence.rc_validating H.hev ⟨dst⟩ hdst _ a ha hst
+  have hq := evidence.rc_quorum H.hev ⟨dst⟩ hdst _ a ha (by omega)
+  refine ⟨?_, ?_, ?_⟩
+  · intro l1 k1 a1 hl1 ha1 hd1 hk1 hlt
+    exact valid_decided g H hS l1 hl1 k1 a1 ha1 hd1 dst hdst { cid := id, bal := r.bal } a ha hq
+      hk1 hlt hcom hacc
+  · intro l1 f hl1 hf hfast
+    exact valid_fast g H hS l1 hl1 id f hf hfast dst hdst _ a ha rfl hq hcom hacc
+  · intro hl hpc
+    obtain ⟨e, he, hs, hsnd, hcid, hbal⟩ := witnesses.rc_lfrom H.hw ⟨dst⟩ hdst _ a ha hl
+    obtain ⟨hp, hc3⟩ := recovery.rc_l H.hrcv ⟨dst⟩ hdst _ a e he ha hl hs hsnd hcid hbal
+    have hd3 := recovery.rc_l_deps H.hrcv ⟨dst⟩ hdst _ a e he ha hl hs hsnd hcid hbal
+    have hsh := records.recok_abal H.hrec e he hs
+    obtain ⟨hA, hB⟩ := reply_committed_agree g H hS e he hs (hp.trans hpc)
+    have hcid' : (eRecoverOK_payload_of e).cid = id := hcid
+    have hbal' : (eRecoverOK_payload_of e).ballot = r.bal := hbal
+    refine ⟨fun l2 k2 a2 hl2 ha2 hk2 hlt => ?_, fun q r2 hq2 hr2 hc2 => ?_⟩
+    · obtain ⟨h1, h2⟩ := hA l2 k2 a2 hl2 ha2 (hk2.trans hcid'.symm) (by omega)
+      exact ⟨hc3.symm.trans h1, fun x => ((hd3 x).symm.trans (h2 x))⟩
+    · obtain ⟨h1, h2⟩ := hB q r2 hq2 (by rw [hcid']; exact hr2) hc2
+      exact ⟨h1.trans hc3, fun x => ((h2 x).trans (hd3 x))⟩
+
+/-- Lines 37–42: a `Commit` has the value of every committed record. -/
+theorem commit_key (g : GW) (H : Inv g) (hS : safety g) (e : Msg E) (he : is_eCommit e)
+    (hs : sent e g) :
+    ∀ (q : MachineRef) (r2 : tRec), is_Replica q g →
+      (g.machines q).fields.Replica_st.get (eCommit_payload_of e).cid = some r2 →
+      r2.phase = tPhase.Committed →
+      r2.cmd = (eCommit_payload_of e).cmd ∧ r2.dep.Equiv (eCommit_payload_of e).deps := by
+  intro q r2 hq hr2 hc2
+  obtain ⟨lv, hlvd⟩ : ∃ lv, lv = leader (eCommit_payload_of e).cid
+      (eCommit_payload_of e).ballot := ⟨_, rfl⟩
+  have hlv : is_Replica lv g := (config.replicas_kind H.hc _).mp (hlvd ▸ decisions.commit_leader H.hdec e he hs)
+  cases hgd : (g.machines lv).fields.Replica_ac.get
+      { cid := (eCommit_payload_of e).cid, bal := (eCommit_payload_of e).ballot } with
+  | some d0 =>
+    have hv := decisions.commit_slow H.hdec e he ⟨lv⟩ hlv d0 hs hgd
+    have hvd := decisions.commit_slow_deps H.hdec e he ⟨lv⟩ hlv d0 hs hgd
+    have := committed_agrees_decided g H hS lv hlv _ d0 hgd hv.1 q hq r2 hr2 hc2
+    exact ⟨this.1.symm.trans hv.2, fun x => ((this.2 x).symm.trans (hvd x))⟩
+  | none =>
+    obtain ⟨h0, hmem⟩ := decisions.commit_fast_known H.hdec e he ⟨lv⟩ hlv hs hlvd
+      (not_mem_of_get_none hgd)
+    obtain ⟨f, hf⟩ := get_of_mem hmem
+    have hv := decisions.commit_fast H.hdec e he ⟨lv⟩ hlv f hs (not_mem_of_get_none hgd) h0 hf
+    have hvd := decisions.commit_fast_deps H.hdec e he ⟨lv⟩ hlv f hs (not_mem_of_get_none hgd) h0 hf
+    -- the record's own origin
+    obtain ⟨lw, hlwd⟩ : ∃ lw, lw = leader (eCommit_payload_of e).cid r2.abal := ⟨_, rfl⟩
+    have hlw : is_Replica lw g := (config.replicas_kind H.hc _).mp (hlwd ▸ decisions.committed_leader H.hdec ⟨q⟩ hq _ r2 hr2 hc2)
+    cases hgd2 : (g.machines lw).fields.Replica_ac.get
+        { cid := (eCommit_payload_of e).cid, bal := r2.abal } with
+    | some d2 =>
+      have hv2 := decisions.committed_slow H.hdec ⟨q⟩ hq ⟨lw⟩ hlw _ r2 d2 hr2 hc2 hgd2
+      have hv2d := decisions.committed_slow_deps H.hdec ⟨q⟩ hq ⟨lw⟩ hlw _ r2 d2 hr2 hc2 hgd2
+      have := safety.fast_proposed hS ⟨lv⟩ hlv ⟨lw⟩ hlw _ _ f d2 hf hv.1 hgd2 rfl
+      exact ⟨hv2.2.symm.trans (this.1.symm.trans hv.2),
+        fun x => ((hv2d x).symm.trans ((this.2 x).symm.trans (hvd x)))⟩
+    | none =>
+      obtain ⟨h02, hmem2⟩ := decisions.committed_fast_known H.hdec ⟨q⟩ hq ⟨lw⟩ hlw _ r2 hr2 hc2
+        hlwd (not_mem_of_get_none hgd2)
+      obtain ⟨f2, hf2⟩ := get_of_mem hmem2
+      have hv2 := decisions.committed_fast H.hdec ⟨q⟩ hq ⟨lw⟩ hlw _ r2 f2 hr2 hc2
+        (not_mem_of_get_none hgd2) h02 hf2
+      have hv2d := decisions.committed_fast_deps H.hdec ⟨q⟩ hq ⟨lw⟩ hlw _ r2 f2 hr2 hc2
+        (not_mem_of_get_none hgd2) h02 hf2
+      have ho1 := owners.pa_owner H.ho ⟨lv⟩ hlv _ hmem
+      have ho2 := owners.pa_owner H.ho ⟨lw⟩ hlw _ hmem2
+      have : lw = lv := ho2.trans ho1.symm
+      subst this
+      rw [hf] at hf2
+      cases hf2
+      exact ⟨hv2.2.symm.trans hv.2, fun x => ((hv2d x).symm.trans (hvd x))⟩
+
+/-! ### The obligations -/
+
+/-- The lemmas, from the premises of `safety`'s obligations. -/
+theorem Inv.of_prem {g : GW}
+    (h : safety g ∧ config g ∧ senders g ∧ sizes g ∧ leaders g ∧ conflict_facts g ∧ owners g ∧
+      stages g ∧ records g ∧ initial g ∧ values g ∧ voters g ∧ ordering g ∧ phase1 g ∧
+      votes g ∧ promises g ∧ recovery g ∧ decisions g ∧ evidence g ∧ waiting g ∧ entries g ∧
+      fastpath g ∧ witnesses g ∧ accepted g) : Inv g := by
+  obtain ⟨-, hc, hsd, hsz, hld, hcf, ho, hstg, hrec, hini, hval, hvo, hord, hph, hvt, hpm,
+    hrcv, hdec, hev, hwt, hen, hfp, hw, hacc⟩ := h
+  exact ⟨hc, hsd, hsz, hld, hcf, ho, hstg, hrec, hini, hval, hvo, hord, hph, hvt, hpm, hrcv,
+    hdec, hev, hwt, hen, hfp, hw, hacc⟩
+
+end EPaxos

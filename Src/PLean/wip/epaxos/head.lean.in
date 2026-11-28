@@ -1,0 +1,785 @@
+import PLean
+
+open PLean
+
+pmodule EPaxos
+
+  system s
+
+  -- A command identifier: the replica that submitted it (`initCoord`), and a number.
+  type tId = (rep : PLean.MachineRef, num : Int)
+
+  enum tPhase { Initial, PreAccepted, Accepted, Committed }
+
+  -- What a replica holds about a command. Payloads are `Int`: 0 is `⊥`, 1 is `Nop`.
+  type tRec = (phase : tPhase, bal : Int, abal : Int, cmd : Int, initCmd : Int,
+               dep : set[tId], initDep : set[tId])
+
+  -- A command at a ballot.
+  type tKey = (cid : tId, bal : Int)
+
+  -- An entry of the set `I` of a `ValidateOK`: a command and whether it was committed.
+  -- `bal` is a ghost: the `abal` of the committed record.
+  type tInv = (cid : tId, com : Bool, bal : Int)
+
+  -- `Waiting(id, k)`; `ballot` is a ghost, the ballot of the recovery that waits.
+  type tWaiting = (ballot : Int, cid : tId, k : Int)
+
+  -- The replies to a command's `PreAccept`s, at its initial coordinator.
+  type tPa = (cmd : Int, deps : set[tId], acks : set[PLean.MachineRef],
+              eqs : set[PLean.MachineRef], udeps : set[tId], done : Bool, fast : Bool)
+
+  -- What a coordinator proposed at a ballot in its `Accept`s, and the replies.
+  type tAc = (cmd : Int, deps : set[tId], acks : set[PLean.MachineRef], done : Bool)
+
+  -- A recovery: the replies to its `Recover`s and `Validate`s. Ghosts: `vfrom` and `lfrom`
+  -- sent the replies kept in `vcmd`, `vdeps` and `lcmd`, `ldeps`; `out` is the line of the
+  -- paper's Figure 5 that ended the recovery, `wit` the entry of `I` that line is about,
+  -- `wbal` the `abal` of the replica's record of that entry's command, and `wwit` the
+  -- `Waiting` message of line 74.
+  type tRc = (acks : set[PLean.MachineRef], bmax : Int, com : Bool, acc : Bool, vcmd : Int,
+              vdeps : set[tId], vfrom : PLean.MachineRef, lead : Bool,
+              pre : set[PLean.MachineRef], pany : Bool, pcmd : Int, pdeps : set[tId],
+              stage : Int, vacks : set[PLean.MachineRef], inv : set[tInv], late : Bool,
+              lphase : tPhase, lcmd : Int, ldeps : set[tId], lfrom : PLean.MachineRef,
+              out : Int, wit : tInv, wbal : Int, wwit : tWaiting)
+
+  type tPreAccept   = (sender : PLean.MachineRef, cid : tId, cmd : Int, deps : set[tId])
+  type tPreAcceptOK = (sender : PLean.MachineRef, cid : tId, deps : set[tId])
+  type tAccept      = (sender : PLean.MachineRef, ballot : Int, cid : tId, cmd : Int,
+                       deps : set[tId])
+  type tAcceptOK    = (sender : PLean.MachineRef, ballot : Int, cid : tId)
+  type tCommit      = (ballot : Int, cid : tId, cmd : Int, deps : set[tId])
+  type tRecover     = (sender : PLean.MachineRef, ballot : Int, cid : tId)
+  type tRecoverOK   = (sender : PLean.MachineRef, ballot : Int, cid : tId, abal : Int,
+                       cmd : Int, dep : set[tId], initDep : set[tId], phase : tPhase)
+  type tValidate    = (sender : PLean.MachineRef, ballot : Int, cid : tId, cmd : Int,
+                       deps : set[tId])
+  type tValidateOK  = (sender : PLean.MachineRef, ballot : Int, cid : tId, inv : set[tInv])
+  type tStart       = (cid : tId, ballot : Int)
+  type tWaitCom     = (cid : tId, item : tInv)
+  type tWaitWait    = (cid : tId, item : tInv, w : tWaiting)
+
+  event eSubmit      : Int
+  event ePreAccept   : tPreAccept
+  event ePreAcceptOK : tPreAcceptOK
+  event eAccept      : tAccept
+  event eAcceptOK    : tAcceptOK
+  event eCommit      : tCommit
+  event eRecover     : tRecover
+  event eRecoverOK   : tRecoverOK
+  event eValidate    : tValidate
+  event eValidateOK  : tValidateOK
+  event eWaiting     : tWaiting
+  -- The steps a replica takes once enough replies are in, or on a timeout.
+  event eDecidePreAccept : tId
+  event eDecideAccept    : tId
+  event eStartRecover    : tStart
+  event eDecideRecover   : tId
+  event eDecideValidate  : tId
+  -- The cases of line 69's `wait until`.
+  event eWaitCommitted   : tWaitCom
+  event eWaitClear       : tId
+  event eWaitWaiting     : tWaitWait
+  event eWaitLate        : tId
+
+  function replicas    : set[PLean.MachineRef]
+  function ballotOwner : Int → PLean.MachineRef
+  -- `f` and `e` of the paper: the failures tolerated, and tolerated on the fast path.
+  function maxFail  : Int
+  function fastFail : Int
+  -- The conflict relation on client commands.
+  function conf : Int → Int → Bool
+
+  function qsize : Int = (replicas.card : Int) - maxFail
+  function fsize : Int = (replicas.card : Int) - fastFail
+
+  -- The coordinator of a command at a ballot.
+  function leader (i : tId) (b : Int) : PLean.MachineRef =
+    if b = 0 then i.rep else ballotOwner b
+
+  -- `⊥` conflicts with nothing, `Nop` with every command.
+  function conflicts (a b : Int) : Bool =
+    if a = 0 ∨ b = 0 then false else if a = 1 ∨ b = 1 then true else (conf a b || conf b a)
+
+  function unionOf (a b : set[tId]) : set[tId] =
+    b.support.foldl (fun (acc : set[tId]) (x : tId) => acc.add x) a
+  function unionInv (a b : set[tInv]) : set[tInv] =
+    b.support.foldl (fun (acc : set[tInv]) (x : tInv) => acc.add x) a
+
+  -- The commands a replica knows that conflict with `c`.
+  function conflictIds (m : map[tId, tRec]) (c : Int) : set[tId] =
+    m.keySet.support.foldl
+      (fun (acc : set[tId]) (x : tId) =>
+        match m.get x with
+        | some r => if conflicts r.cmd c then acc.add x else acc
+        | none => acc)
+      PLean.PSet.empty
+
+  -- Line 86: the commands that invalidate, or may come to invalidate, the recovery of `i`
+  -- with payload `c` and dependencies `d`.
+  function invalidators (m : map[tId, tRec]) (i : tId) (c : Int) (d : set[tId]) : set[tInv] =
+    m.keySet.support.foldl
+      (fun (acc : set[tInv]) (x : tId) =>
+        match m.get x with
+        | some r =>
+          if x ≠ i ∧ ¬ (x ∈ d) ∧
+              (if r.phase = tPhase.Committed
+               then r.cmd ≠ 1 ∧ ¬ (i ∈ r.dep) ∧ conflicts c r.cmd = true
+               else r.initCmd ≠ 0 ∧ ¬ (i ∈ r.initDep) ∧ conflicts c r.initCmd = true)
+          then acc.add { cid := x, com := decide (r.phase = tPhase.Committed), bal := r.abal }
+          else acc
+        | none => acc)
+      PLean.PSet.empty
+
+  function noInv (a : set[tInv]) : Bool = a.support.isEmpty
+  function anyCom (a : set[tInv]) : Bool = a.support.any (fun (y : tInv) => y.com)
+  function anyOut (a : set[tInv]) (q : set[PLean.MachineRef]) : Bool =
+    a.support.any (fun (y : tInv) => !(q.mem y.cid.rep))
+  -- Line 72: every command of `a` is committed, with `Nop` or depending on `i`.
+  function allClear (m : map[tId, tRec]) (a : set[tInv]) (i : tId) : Bool =
+    a.support.all (fun (y : tInv) =>
+      match m.get y.cid with
+      | some r => decide (r.phase = tPhase.Committed ∧ (r.cmd = 1 ∨ i ∈ r.dep))
+      | none => false)
+
+  machine Replica {
+    var st    : map[tId, tRec]
+    var next  : Int
+    var pa    : map[tId, tPa]
+    var ac    : map[tKey, tAc]
+    var rc    : map[tKey, tRc]
+    var waits : set[tWaiting]
+
+    start state Run {
+
+      -- submit(c), lines 8–10; the replica pre-accepts its own command (lines 12–17).
+      on eSubmit (c : Int) {
+        if c ≠ 0 ∧ c ≠ 1 then do
+          var i : tId
+          i = { rep := this.ref, num := next }
+          next = next + 1
+          if ¬ (i ∈ st) ∧ ¬ (i ∈ pa) then do
+            var d : set[tId]
+            d = conflictIds st c
+            st[i] = { phase := tPhase.PreAccepted, bal := 0, abal := 0, cmd := c, initCmd := c,
+                      dep := d, initDep := d }
+            pa[i] = { cmd := c, deps := d, acks := PLean.PSet.empty.add this.ref,
+                      eqs := PLean.PSet.empty.add this.ref, udeps := d, done := false,
+                      fast := false }
+            send this.ref, ePreAcceptOK, (sender = this.ref, cid = i, deps = d)
+            foreach (x in replicas)
+              invariant pre_accepts :
+                new_sends e => e is ePreAccept ∧ e.target ∈ replicas ∧
+                  (ePreAccept_payload_of e).sender = this.ref ∧
+                  (ePreAccept_payload_of e).cid = i ∧
+                  (ePreAccept_payload_of e).cmd = c ∧
+                  (ePreAccept_payload_of e).deps = d ;
+            {
+              if x ≠ this.ref then do
+                send x, ePreAccept, (sender = this.ref, cid = i, cmd = c, deps = d)
+            }
+      }
+
+      -- Lines 11–18.
+      on ePreAccept (m : tPreAccept) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if m.cid ∈ st then do
+          old = st[m.cid]
+        if old.bal = 0 ∧ old.phase = tPhase.Initial then do
+          var d : set[tId]
+          d = unionOf m.deps (conflictIds st m.cmd)
+          st[m.cid] = { old with phase := tPhase.PreAccepted, cmd := m.cmd, initCmd := m.cmd,
+                                 dep := d, initDep := m.deps }
+          send m.sender, ePreAcceptOK, (sender = this.ref, cid = m.cid, deps = d)
+      }
+
+      on ePreAcceptOK (m : tPreAcceptOK) {
+        if m.cid ∈ pa then do
+          var a : tPa
+          a = pa[m.cid]
+          if ¬ a.done ∧ ¬ (m.sender ∈ a.acks) then do
+            if m.deps == a.deps then do
+              pa[m.cid] = { a with acks := a.acks.add m.sender, eqs := a.eqs.add m.sender,
+                                   udeps := unionOf a.udeps m.deps }
+            else do
+              pa[m.cid] = { a with acks := a.acks.add m.sender,
+                                   udeps := unionOf a.udeps m.deps }
+      }
+
+      -- Lines 19–25: the fast path, or the slow path.
+      on eDecidePreAccept (i : tId) {
+        if i ∈ pa ∧ i ∈ st then do
+          var a : tPa
+          a = pa[i]
+          var r : tRec
+          r = st[i]
+          if ¬ a.done ∧ r.bal = 0 ∧ r.phase = tPhase.PreAccepted ∧
+              (a.acks.card : Int) ≥ qsize then do
+            if (a.eqs.card : Int) ≥ fsize then do
+              pa[i] = { a with done := true, fast := true }
+              st[i] = { r with abal := 0, dep := r.initDep, phase := tPhase.Committed }
+              foreach (x in replicas)
+                invariant commits :
+                  new_sends e => e is eCommit ∧ e.target ∈ replicas ∧
+                    (eCommit_payload_of e).ballot = 0 ∧
+                    (eCommit_payload_of e).cid = i ∧
+                    (eCommit_payload_of e).cmd = r.cmd ∧
+                    (eCommit_payload_of e).deps = r.initDep ;
+              {
+                if x ≠ this.ref then do
+                  send x, eCommit, (ballot = 0, cid = i, cmd = r.cmd, deps = r.initDep)
+              }
+            else do
+              pa[i] = { a with done := true }
+              st[i] = { r with abal := 0, dep := a.udeps, phase := tPhase.Accepted }
+              ac[{ cid := i, bal := 0 }] = { cmd := r.cmd, deps := a.udeps,
+                                             acks := PLean.PSet.empty.add this.ref,
+                                             done := false }
+              send this.ref, eAcceptOK, (sender = this.ref, ballot = 0, cid = i)
+              foreach (x in replicas)
+                invariant accepts :
+                  new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                    (eAccept_payload_of e).sender = this.ref ∧
+                    (eAccept_payload_of e).ballot = 0 ∧
+                    (eAccept_payload_of e).cid = i ∧
+                    (eAccept_payload_of e).cmd = r.cmd ∧
+                    (eAccept_payload_of e).deps = a.udeps ;
+              {
+                if x ≠ this.ref then do
+                  send x, eAccept,
+                    (sender = this.ref, ballot = 0, cid = i, cmd = r.cmd, deps = a.udeps)
+              }
+      }
+
+      -- Lines 26–33.
+      on eAccept (m : tAccept) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if m.cid ∈ st then do
+          old = st[m.cid]
+        if old.bal ≤ m.ballot ∧ ¬ (old.bal = m.ballot ∧ old.phase = tPhase.Committed) then do
+          st[m.cid] = { old with bal := m.ballot, abal := m.ballot, cmd := m.cmd,
+                                 dep := m.deps, phase := tPhase.Accepted }
+          send m.sender, eAcceptOK, (sender = this.ref, ballot = m.ballot, cid = m.cid)
+      }
+
+      on eAcceptOK (m : tAcceptOK) {
+        var k : tKey
+        k = { cid := m.cid, bal := m.ballot }
+        if k ∈ ac then do
+          var a : tAc
+          a = ac[k]
+          if ¬ a.done then do
+            ac[k] = { a with acks := a.acks.add m.sender }
+      }
+
+      -- Lines 34–36.
+      on eDecideAccept (i : tId) {
+        if i ∈ st then do
+          var r : tRec
+          r = st[i]
+          var k : tKey
+          k = { cid := i, bal := r.bal }
+          if r.phase = tPhase.Accepted ∧ k ∈ ac then do
+            var a : tAc
+            a = ac[k]
+            if ¬ a.done ∧ (a.acks.card : Int) ≥ qsize then do
+              ac[k] = { a with done := true }
+              st[i] = { r with abal := r.bal, phase := tPhase.Committed }
+              foreach (x in replicas)
+                invariant commits :
+                  new_sends e => e is eCommit ∧ e.target ∈ replicas ∧
+                    (eCommit_payload_of e).ballot = r.bal ∧
+                    (eCommit_payload_of e).cid = i ∧
+                    (eCommit_payload_of e).cmd = r.cmd ∧
+                    (eCommit_payload_of e).deps = r.dep ;
+              {
+                if x ≠ this.ref then do
+                  send x, eCommit, (ballot = r.bal, cid = i, cmd = r.cmd, deps = r.dep)
+              }
+      }
+
+      -- Lines 37–42.
+      on eCommit (m : tCommit) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if m.cid ∈ st then do
+          old = st[m.cid]
+        if old.bal = m.ballot then do
+          st[m.cid] = { old with abal := m.ballot, cmd := m.cmd, dep := m.deps,
+                                 phase := tPhase.Committed }
+      }
+
+      -- recover(id), lines 43–45; the replica joins its own ballot (lines 47–49).
+      on eStartRecover (p : tStart) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if p.cid ∈ st then do
+          old = st[p.cid]
+        var k : tKey
+        k = { cid := p.cid, bal := p.ballot }
+        if p.ballot ≥ 1 ∧ ballotOwner p.ballot = this.ref ∧ old.bal < p.ballot ∧
+            ¬ (k ∈ rc) ∧ ¬ (k ∈ ac) then do
+          st[p.cid] = { old with bal := p.ballot }
+          rc[k] = { acks := PLean.PSet.empty.add this.ref, bmax := old.abal,
+                    com := decide (old.phase = tPhase.Committed),
+                    acc := decide (old.phase = tPhase.Accepted), vcmd := old.cmd,
+                    vdeps := old.dep, vfrom := this.ref,
+                    lead := decide (this.ref = p.cid.rep), pre := ∅, pany := false,
+                    pcmd := 0, pdeps := ∅, stage := 0, vacks := ∅, inv := ∅,
+                    late := false, lphase := tPhase.Initial, lcmd := 0, ldeps := ∅,
+                    lfrom := this.ref, out := 0,
+                    wit := { cid := p.cid, com := false, bal := 0 }, wbal := 0,
+                    wwit := { ballot := 0, cid := p.cid, k := 0 } }
+          if old.phase = tPhase.PreAccepted ∧ old.dep == old.initDep then do
+            var a : tRc
+            a = rc[k]
+            rc[k] = { a with pre := PLean.PSet.empty.add this.ref, pany := true,
+                             pcmd := old.cmd, pdeps := old.dep }
+          send this.ref, eRecoverOK,
+            (sender = this.ref, ballot = p.ballot, cid = p.cid, abal = old.abal,
+             cmd = old.cmd, dep = old.dep, initDep = old.initDep, phase = old.phase)
+          foreach (x in replicas)
+            invariant recovers :
+              new_sends e => e is eRecover ∧ e.target ∈ replicas ∧
+                (eRecover_payload_of e).sender = this.ref ∧
+                (eRecover_payload_of e).ballot = p.ballot ∧
+                (eRecover_payload_of e).cid = p.cid ;
+          {
+            if x ≠ this.ref then do
+              send x, eRecover, (sender = this.ref, ballot = p.ballot, cid = p.cid)
+          }
+      }
+
+      -- Lines 46–49.
+      on eRecover (m : tRecover) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if m.cid ∈ st then do
+          old = st[m.cid]
+        if old.bal < m.ballot then do
+          st[m.cid] = { old with bal := m.ballot }
+          send m.sender, eRecoverOK,
+            (sender = this.ref, ballot = m.ballot, cid = m.cid, abal = old.abal,
+             cmd = old.cmd, dep = old.dep, initDep = old.initDep, phase = old.phase)
+      }
+
+      -- The replies of a recovery: `bmax`, a committed or else an accepted reply at `bmax`
+      -- (lines 52–55), whether the initial coordinator replied (line 56), and `R_max`
+      -- (lines 57–59). A reply that comes after the quorum is kept for line 76.
+      on eRecoverOK (m : tRecoverOK) {
+        var k : tKey
+        k = { cid := m.cid, bal := m.ballot }
+        if k ∈ rc then do
+          var a : tRc
+          a = rc[k]
+          if ¬ (m.sender ∈ a.acks) then do
+            if a.stage = 0 then do
+              let above : Bool := decide (m.abal > a.bmax)
+              let level : Bool := decide (m.abal = a.bmax)
+              let isCom : Bool := decide (m.phase = tPhase.Committed)
+              let isAcc : Bool := decide (m.phase = tPhase.Accepted)
+              let take : Bool :=
+                above || (level && ((isCom && !a.com) || (isAcc && !a.com && !a.acc)))
+              if m.phase = tPhase.PreAccepted ∧ m.dep == m.initDep then do
+                rc[k] = { a with acks := a.acks.add m.sender,
+                                 bmax := if above then m.abal else a.bmax,
+                                 com := if above then isCom else (a.com || (level && isCom)),
+                                 acc := if above then isAcc else (a.acc || (level && isAcc)),
+                                 vcmd := if take then m.cmd else a.vcmd,
+                                 vdeps := if take then m.dep else a.vdeps,
+                                 vfrom := if take then m.sender else a.vfrom,
+                                 lead := a.lead || decide (m.sender = m.cid.rep),
+                                 pre := a.pre.add m.sender, pany := true,
+                                 pcmd := if a.pany then a.pcmd else m.cmd,
+                                 pdeps := if a.pany then a.pdeps else m.dep }
+              else do
+                rc[k] = { a with acks := a.acks.add m.sender,
+                                 bmax := if above then m.abal else a.bmax,
+                                 com := if above then isCom else (a.com || (level && isCom)),
+                                 acc := if above then isAcc else (a.acc || (level && isAcc)),
+                                 vcmd := if take then m.cmd else a.vcmd,
+                                 vdeps := if take then m.dep else a.vdeps,
+                                 vfrom := if take then m.sender else a.vfrom,
+                                 lead := a.lead || decide (m.sender = m.cid.rep) }
+            else if a.stage = 1 ∨ a.stage = 2 then do
+              if m.phase = tPhase.Committed ∨ m.phase = tPhase.Accepted ∨
+                  m.sender = m.cid.rep then do
+                rc[k] = { a with late := true, lphase := m.phase, lcmd := m.cmd,
+                                 ldeps := m.dep, lfrom := m.sender }
+      }
+
+      -- Lines 50–60 and 80.
+      on eDecideRecover (i : tId) {
+        if i ∈ st then do
+          var r : tRec
+          r = st[i]
+          var k : tKey
+          k = { cid := i, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 0 ∧ (a.acks.card : Int) ≥ qsize then do
+              if a.com then do
+                -- line 54
+                ac[k] = { cmd := a.vcmd, deps := a.vdeps, acks := ∅, done := true }
+                st[i] = { r with abal := r.bal, cmd := a.vcmd, dep := a.vdeps,
+                                 phase := tPhase.Committed }
+                rc[k] = { a with stage := 3, out := 54 }
+                foreach (x in replicas)
+                  invariant commits :
+                    new_sends e => e is eCommit ∧ e.target ∈ replicas ∧
+                      (eCommit_payload_of e).ballot = r.bal ∧
+                      (eCommit_payload_of e).cid = i ∧
+                      (eCommit_payload_of e).cmd = a.vcmd ∧
+                      (eCommit_payload_of e).deps = a.vdeps ;
+                {
+                  if x ≠ this.ref then do
+                    send x, eCommit, (ballot = r.bal, cid = i, cmd = a.vcmd, deps = a.vdeps)
+                }
+              else if a.acc ∨ a.lead ∨
+                  ¬ (a.pany ∧ (a.pre.card : Int) ≥ (a.acks.card : Int) - fastFail) then do
+                -- lines 55, 56 and 80
+                if r.phase ≠ tPhase.Committed then do
+                  let vc : Int := if a.acc then a.vcmd else 1
+                  let vd : set[tId] := if a.acc then a.vdeps else ∅
+                  ac[k] = { cmd := vc, deps := vd, acks := PLean.PSet.empty.add this.ref,
+                            done := false }
+                  st[i] = { r with abal := r.bal, cmd := vc, dep := vd,
+                                   phase := tPhase.Accepted }
+                  rc[k] = { a with stage := 3,
+                                   out := if a.acc then 55 else if a.lead then 56 else 80 }
+                  send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = i)
+                  foreach (x in replicas)
+                    invariant accepts :
+                      new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                        (eAccept_payload_of e).sender = this.ref ∧
+                        (eAccept_payload_of e).ballot = r.bal ∧
+                        (eAccept_payload_of e).cid = i ∧
+                        (eAccept_payload_of e).cmd = vc ∧
+                        (eAccept_payload_of e).deps = vd ;
+                  {
+                    if x ≠ this.ref then do
+                      send x, eAccept,
+                        (sender = this.ref, ballot = r.bal, cid = i, cmd = vc, deps = vd)
+                  }
+              else do
+                -- lines 57–60; the replica validates its own record (lines 82–87)
+                if r.phase ≠ tPhase.Accepted ∧ r.phase ≠ tPhase.Committed then do
+                  var iv : set[tInv]
+                  iv = invalidators st i a.pcmd a.pdeps
+                  st[i] = { r with cmd := a.pcmd, initCmd := a.pcmd, initDep := a.pdeps }
+                  rc[k] = { a with stage := 1, vacks := PLean.PSet.empty.add this.ref,
+                                   inv := iv }
+                  send this.ref, eValidateOK,
+                    (sender = this.ref, ballot = r.bal, cid = i, inv = iv)
+                  foreach (x in a.acks)
+                    invariant validates :
+                      new_sends e => e is eValidate ∧ e.target ∈ a.acks ∧
+                        (eValidate_payload_of e).sender = this.ref ∧
+                        (eValidate_payload_of e).ballot = r.bal ∧
+                        (eValidate_payload_of e).cid = i ∧
+                        (eValidate_payload_of e).cmd = a.pcmd ∧
+                        (eValidate_payload_of e).deps = a.pdeps ;
+                  {
+                    if x ≠ this.ref then do
+                      send x, eValidate,
+                        (sender = this.ref, ballot = r.bal, cid = i, cmd = a.pcmd,
+                         deps = a.pdeps)
+                  }
+      }
+
+      -- Lines 81–87. A replica that has accepted or committed the command ignores the
+      -- message: the paper shows it then gets none (Proposition 17, case (ii)).
+      on eValidate (m : tValidate) {
+        var old : tRec
+        old = { phase := tPhase.Initial, bal := 0, abal := 0, cmd := 0, initCmd := 0,
+                dep := ∅, initDep := ∅ }
+        if m.cid ∈ st then do
+          old = st[m.cid]
+        if old.bal = m.ballot ∧ old.phase ≠ tPhase.Accepted ∧
+            old.phase ≠ tPhase.Committed then do
+          var iv : set[tInv]
+          iv = invalidators st m.cid m.cmd m.deps
+          st[m.cid] = { old with cmd := m.cmd, initCmd := m.cmd, initDep := m.deps }
+          send m.sender, eValidateOK,
+            (sender = this.ref, ballot = m.ballot, cid = m.cid, inv = iv)
+      }
+
+      on eValidateOK (m : tValidateOK) {
+        var k : tKey
+        k = { cid := m.cid, bal := m.ballot }
+        if k ∈ rc then do
+          var a : tRc
+          a = rc[k]
+          if a.stage = 1 ∧ m.sender ∈ a.acks ∧ ¬ (m.sender ∈ a.vacks) then do
+            rc[k] = { a with vacks := a.vacks.add m.sender, inv := unionInv a.inv m.inv }
+      }
+
+      -- Lines 61–68.
+      on eDecideValidate (i : tId) {
+        if i ∈ st then do
+          var r : tRec
+          r = st[i]
+          var k : tKey
+          k = { cid := i, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 1 ∧ (a.vacks.card : Int) ≥ (a.acks.card : Int) then do
+              if noInv a.inv ∨ anyCom a.inv ∨
+                  ((a.pre.card : Int) = (a.acks.card : Int) - fastFail ∧
+                    anyOut a.inv a.acks) then do
+                -- lines 63–66
+                if r.phase ≠ tPhase.Committed then do
+                  let vc : Int := if noInv a.inv then a.pcmd else 1
+                  let vd : set[tId] := if noInv a.inv then a.pdeps else ∅
+                  ac[k] = { cmd := vc, deps := vd, acks := PLean.PSet.empty.add this.ref,
+                            done := false }
+                  st[i] = { r with abal := r.bal, cmd := vc, dep := vd,
+                                   phase := tPhase.Accepted }
+                  rc[k] = { a with stage := 3,
+                                   out := if noInv a.inv then 64
+                                          else if anyCom a.inv then 65 else 66 }
+                  send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = i)
+                  foreach (x in replicas)
+                    invariant accepts :
+                      new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                        (eAccept_payload_of e).sender = this.ref ∧
+                        (eAccept_payload_of e).ballot = r.bal ∧
+                        (eAccept_payload_of e).cid = i ∧
+                        (eAccept_payload_of e).cmd = vc ∧
+                        (eAccept_payload_of e).deps = vd ;
+                  {
+                    if x ≠ this.ref then do
+                      send x, eAccept,
+                        (sender = this.ref, ballot = r.bal, cid = i, cmd = vc, deps = vd)
+                  }
+              else do
+                -- line 68
+                rc[k] = { a with stage := 2 }
+                foreach (x in replicas)
+                  invariant waitings :
+                    new_sends e => e is eWaiting ∧ e.target ∈ replicas ∧
+                      (eWaiting_payload_of e).ballot = r.bal ∧
+                      (eWaiting_payload_of e).cid = i ∧
+                      (eWaiting_payload_of e).k = (a.pre.card : Int) ;
+                {
+                  if x ≠ this.ref then do
+                    send x, eWaiting, (ballot = r.bal, cid = i, k = (a.pre.card : Int))
+                }
+      }
+
+      on eWaiting (m : tWaiting) {
+        if m.k > (replicas.card : Int) - maxFail - fastFail then do
+          waits += (m)
+      }
+
+      -- Lines 70–71: the command of an entry of `I` has been committed, and invalidates.
+      on eWaitCommitted (p : tWaitCom) {
+        if p.cid ∈ st ∧ p.item.cid ∈ st then do
+          var r : tRec
+          r = st[p.cid]
+          var rx : tRec
+          rx = st[p.item.cid]
+          var k : tKey
+          k = { cid := p.cid, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 2 ∧ p.item ∈ a.inv ∧ rx.phase = tPhase.Committed ∧ rx.cmd ≠ 1 ∧
+                ¬ (p.cid ∈ rx.dep) ∧ r.phase ≠ tPhase.Committed then do
+              ac[k] = { cmd := 1, deps := ∅, acks := PLean.PSet.empty.add this.ref,
+                        done := false }
+              st[p.cid] = { r with abal := r.bal, cmd := 1, dep := ∅,
+                                   phase := tPhase.Accepted }
+              rc[k] = { a with stage := 3, out := 71, wit := p.item, wbal := rx.abal }
+              send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = p.cid)
+              foreach (x in replicas)
+                invariant accepts :
+                  new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                    (eAccept_payload_of e).sender = this.ref ∧
+                    (eAccept_payload_of e).ballot = r.bal ∧
+                    (eAccept_payload_of e).cid = p.cid ∧
+                    (eAccept_payload_of e).cmd = 1 ∧
+                    (eAccept_payload_of e).deps = (∅ : set[tId]) ;
+              {
+                if x ≠ this.ref then do
+                  send x, eAccept,
+                    (sender = this.ref, ballot = r.bal, cid = p.cid, cmd = 1, deps = ∅)
+              }
+      }
+
+      -- Lines 72–73: the commands of `I` are committed, and none invalidates.
+      on eWaitClear (i : tId) {
+        if i ∈ st then do
+          var r : tRec
+          r = st[i]
+          var k : tKey
+          k = { cid := i, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 2 ∧ allClear st a.inv i ∧ r.phase ≠ tPhase.Committed then do
+              ac[k] = { cmd := a.pcmd, deps := a.pdeps, acks := PLean.PSet.empty.add this.ref,
+                        done := false }
+              st[i] = { r with abal := r.bal, cmd := a.pcmd, dep := a.pdeps,
+                               phase := tPhase.Accepted }
+              rc[k] = { a with stage := 3, out := 73 }
+              send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = i)
+              foreach (x in replicas)
+                invariant accepts :
+                  new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                    (eAccept_payload_of e).sender = this.ref ∧
+                    (eAccept_payload_of e).ballot = r.bal ∧
+                    (eAccept_payload_of e).cid = i ∧
+                    (eAccept_payload_of e).cmd = a.pcmd ∧
+                    (eAccept_payload_of e).deps = a.pdeps ;
+              {
+                if x ≠ this.ref then do
+                  send x, eAccept,
+                    (sender = this.ref, ballot = r.bal, cid = i, cmd = a.pcmd, deps = a.pdeps)
+              }
+      }
+
+      -- Lines 74–75: the recovery of the command of an entry of `I` waits too.
+      on eWaitWaiting (p : tWaitWait) {
+        if p.cid ∈ st then do
+          var r : tRec
+          r = st[p.cid]
+          var k : tKey
+          k = { cid := p.cid, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 2 ∧ p.item ∈ a.inv ∧ p.w ∈ waits ∧ p.w.cid = p.item.cid ∧
+                r.phase ≠ tPhase.Committed then do
+              ac[k] = { cmd := 1, deps := ∅, acks := PLean.PSet.empty.add this.ref,
+                        done := false }
+              st[p.cid] = { r with abal := r.bal, cmd := 1, dep := ∅,
+                                   phase := tPhase.Accepted }
+              rc[k] = { a with stage := 3, out := 75, wit := p.item, wwit := p.w }
+              send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = p.cid)
+              foreach (x in replicas)
+                invariant accepts :
+                  new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                    (eAccept_payload_of e).sender = this.ref ∧
+                    (eAccept_payload_of e).ballot = r.bal ∧
+                    (eAccept_payload_of e).cid = p.cid ∧
+                    (eAccept_payload_of e).cmd = 1 ∧
+                    (eAccept_payload_of e).deps = (∅ : set[tId]) ;
+              {
+                if x ≠ this.ref then do
+                  send x, eAccept,
+                    (sender = this.ref, ballot = r.bal, cid = p.cid, cmd = 1, deps = ∅)
+              }
+      }
+
+      -- Lines 76–79: a `RecoverOK` came from outside the quorum.
+      on eWaitLate (i : tId) {
+        if i ∈ st then do
+          var r : tRec
+          r = st[i]
+          var k : tKey
+          k = { cid := i, bal := r.bal }
+          if k ∈ rc then do
+            var a : tRc
+            a = rc[k]
+            if a.stage = 2 ∧ a.late then do
+              if a.lphase = tPhase.Committed then do
+                ac[k] = { cmd := a.lcmd, deps := a.ldeps, acks := ∅, done := true }
+                st[i] = { r with abal := r.bal, cmd := a.lcmd, dep := a.ldeps,
+                                 phase := tPhase.Committed }
+                rc[k] = { a with stage := 3, out := 77 }
+                foreach (x in replicas)
+                  invariant commits :
+                    new_sends e => e is eCommit ∧ e.target ∈ replicas ∧
+                      (eCommit_payload_of e).ballot = r.bal ∧
+                      (eCommit_payload_of e).cid = i ∧
+                      (eCommit_payload_of e).cmd = a.lcmd ∧
+                      (eCommit_payload_of e).deps = a.ldeps ;
+                {
+                  if x ≠ this.ref then do
+                    send x, eCommit, (ballot = r.bal, cid = i, cmd = a.lcmd, deps = a.ldeps)
+                }
+              else if r.phase ≠ tPhase.Committed then do
+                let acc : Bool := decide (a.lphase = tPhase.Accepted)
+                let vc : Int := if acc then a.lcmd else 1
+                let vd : set[tId] := if acc then a.ldeps else ∅
+                ac[k] = { cmd := vc, deps := vd, acks := PLean.PSet.empty.add this.ref,
+                          done := false }
+                st[i] = { r with abal := r.bal, cmd := vc, dep := vd,
+                                 phase := tPhase.Accepted }
+                rc[k] = { a with stage := 3, out := if acc then 78 else 79 }
+                send this.ref, eAcceptOK, (sender = this.ref, ballot = r.bal, cid = i)
+                foreach (x in replicas)
+                  invariant accepts :
+                    new_sends e => e is eAccept ∧ e.target ∈ replicas ∧
+                      (eAccept_payload_of e).sender = this.ref ∧
+                      (eAccept_payload_of e).ballot = r.bal ∧
+                      (eAccept_payload_of e).cid = i ∧
+                      (eAccept_payload_of e).cmd = vc ∧
+                      (eAccept_payload_of e).deps = vd ;
+                {
+                  if x ≠ this.ref then do
+                    send x, eAccept,
+                      (sender = this.ref, ballot = r.bal, cid = i, cmd = vc, deps = vd)
+                }
+      }
+    }
+  }
+
+  -- The environment: a client that submits a command to a replica, and the timeouts
+  -- that ask the replica to take a step.
+  machine Env {
+    var replica : PLean.MachineRef
+    var kind    : Int
+    var cmd     : Int
+    var cid     : tId
+    var ballot  : Int
+    var item    : tInv
+    var w       : tWaiting
+
+    -- One message, of the kind `kind` says: an initial world has any number of `Env`
+    -- machines, with any values, so any of these arrives at any time, or never.
+    start state Run {
+      entry {
+        if kind = 0 then do
+          send replica, eSubmit, cmd
+        else if kind = 1 then do
+          send replica, eDecidePreAccept, cid
+        else if kind = 2 then do
+          send replica, eDecideAccept, cid
+        else if kind = 3 then do
+          send replica, eStartRecover, (cid = cid, ballot = ballot)
+        else if kind = 4 then do
+          send replica, eDecideRecover, cid
+        else if kind = 5 then do
+          send replica, eDecideValidate, cid
+        else if kind = 6 then do
+          send replica, eWaitCommitted, (cid = cid, item = item)
+        else if kind = 7 then do
+          send replica, eWaitClear, cid
+        else if kind = 8 then do
+          send replica, eWaitWaiting, (cid = cid, item = item, w = w)
+        else do
+          send replica, eWaitLate, cid
+      }
+    }
+  }
+
+  init-holds ∀ r : PLean.MachineRef, r ∈ replicas ↔ is_Replica r s
+  init-holds ∀ (r : Replica) (i : tId), ¬ (i ∈ r.st)
+  init-holds ∀ (r : Replica) (i : tId), ¬ (i ∈ r.pa)
+  init-holds ∀ (r : Replica) (k : tKey), ¬ (k ∈ r.ac)
+  init-holds ∀ (r : Replica) (k : tKey), ¬ (k ∈ r.rc)
+  init-holds ∀ (r : Replica) (w : tWaiting), ¬ (w ∈ r.waits)
+  init-holds ∀ v : Env, v.replica ∈ replicas
+

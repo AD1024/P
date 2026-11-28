@@ -1,0 +1,519 @@
+
+  -- The message behind an entry of a coordinator's record, and behind a pre-accepted record.
+  -- These are the invariants that conclude that a message exists; the solvers get them
+  -- with no other premise.
+  Lemma witnesses {
+    invariant acks_replied :
+      ∀ (l : Replica) (i : tId) (a : tPa) (x : PLean.MachineRef), l.pa[i]? = some a →
+        x ∈ a.acks → ∃ e : ePreAcceptOK, sent e s ∧ e.sender = x ∧ e.cid = i
+    invariant ac_replied :
+      ∀ (l : Replica) (k : tKey) (a : tAc) (x : PLean.MachineRef), l.ac[k]? = some a →
+        x ∈ a.acks →
+        ∃ e : eAcceptOK, sent e s ∧ e.sender = x ∧ e.cid = k.cid ∧ e.ballot = k.bal
+    invariant rc_replied :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (x : PLean.MachineRef), l.rc[k]? = some a →
+        x ∈ a.acks →
+        ∃ e : eRecoverOK, sent e s ∧ e.sender = x ∧ e.cid = k.cid ∧ e.ballot = k.bal
+    invariant rc_lfrom :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.late = true →
+        ∃ e : eRecoverOK, sent e s ∧ e.sender = a.lfrom ∧ e.cid = k.cid ∧ e.ballot = k.bal
+    invariant waits_sent :
+      ∀ (r : Replica) (w : tWaiting), w ∈ r.waits →
+        ∃ m : eWaiting, sent m s ∧ m.cid = w.cid ∧ m.ballot = w.ballot ∧ m.k = w.k
+    invariant inv_from :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (y : tInv), l.rc[k]? = some a → y ∈ a.inv →
+        ∃ e : eValidateOK, sent e s ∧ e.cid = k.cid ∧ e.ballot = k.bal ∧ y ∈ e.inv
+    invariant pre_voted :
+      ∀ (x : Replica) (i : tId) (rec : tRec), x.st[i]? = some rec →
+        rec.phase = tPhase.PreAccepted →
+        ∃ e : ePreAcceptOK, sent e s ∧ e.sender = x.ref ∧ e.cid = i
+    invariant promise_pre :
+      ∀ e : eRecoverOK, sent e s → e.phase = tPhase.PreAccepted →
+        ∃ p : ePreAcceptOK, sent p s ∧ p.sender = e.sender ∧ p.cid = e.cid
+  }
+
+  -- The replies to a command's `PreAccept`s.
+  Lemma phase1 {
+    invariant pa_self :
+      ∀ (l : Replica) (i : tId) (a : tPa), l.pa[i]? = some a → l.ref ∈ a.eqs
+    invariant eqs_acks :
+      ∀ (l : Replica) (i : tId) (a : tPa) (x : PLean.MachineRef), l.pa[i]? = some a →
+        x ∈ a.eqs → x ∈ a.acks
+    invariant acks_known :
+      ∀ (l x : Replica) (i : tId) (a : tPa), l.pa[i]? = some a → x.ref ∈ a.acks → i ∈ x.st
+    invariant acks_seen :
+      ∀ (l x : Replica) (i : tId) (a : tPa) (rec : tRec), l.pa[i]? = some a →
+        x.ref ∈ a.acks → x.st[i]? = some rec → rec.phase ≠ tPhase.Initial
+    invariant eqs_same :
+      ∀ (l : Replica) (i : tId) (a : tPa) (e : ePreAcceptOK), l.pa[i]? = some a → sent e s →
+        e.sender ∈ a.eqs → e.cid = i → e.deps = a.deps
+    invariant udeps_sup :
+      ∀ (l : Replica) (i : tId) (a : tPa) (e : ePreAcceptOK) (y : tId), l.pa[i]? = some a →
+        sent e s → e.sender ∈ a.acks → e.cid = i → y ∈ e.deps → y ∈ a.udeps
+    invariant pa_fast :
+      ∀ (l : Replica) (i : tId) (a : tPa), l.pa[i]? = some a → a.fast = true →
+        (a.eqs.card : Int) ≥ fsize
+    invariant pa_done :
+      ∀ (l : Replica) (i : tId) (a : tPa), l.pa[i]? = some a → a.done = true →
+        (a.acks.card : Int) ≥ qsize
+    invariant slow_value :
+      ∀ (l : Replica) (i : tId) (a : tPa) (c : tAc), l.pa[i]? = some a →
+        l.ac[({ cid := i, bal := 0 } : tKey)]? = some c → c.cmd = a.cmd
+    invariant slow_deps :
+      ∀ (l : Replica) (i : tId) (a : tPa) (c : tAc), l.pa[i]? = some a →
+        l.ac[({ cid := i, bal := 0 } : tKey)]? = some c → c.deps = a.udeps
+  }
+
+  -- An `Accept` is of what the coordinator of its ballot proposed; a vote is recorded by its
+  -- sender; a coordinator knows the command of its own attempts.
+  Lemma votes {
+    invariant accept_ballot : ∀ e : eAccept, sent e s → e.ballot ≥ 0
+    invariant accept_leader : ∀ e : eAccept, sent e s → e.sender = leader e.cid e.ballot
+    invariant accept_sender :
+      ∀ (e : eAccept) (l : Replica), sent e s → e.sender = l.ref →
+        ({ cid := e.cid, bal := e.ballot } : tKey) ∈ l.ac
+    invariant accept_value :
+      ∀ (e : eAccept) (l : Replica) (a : tAc), sent e s →
+        l.ac[({ cid := e.cid, bal := e.ballot } : tKey)]? = some a → a.cmd = e.cmd
+    invariant accept_deps :
+      ∀ (e : eAccept) (l : Replica) (a : tAc), sent e s →
+        l.ac[({ cid := e.cid, bal := e.ballot } : tKey)]? = some a → a.deps = e.deps
+    invariant vote_known :
+      ∀ (e : eAcceptOK) (x : Replica), sent e s → e.sender = x.ref → e.cid ∈ x.st
+    invariant vote_recorded :
+      ∀ (e : eAcceptOK) (x : Replica) (rec : tRec), sent e s → e.sender = x.ref →
+        x.st[e.cid]? = some rec →
+        e.ballot ≤ rec.abal ∧ rec.phase ≠ tPhase.Initial ∧ rec.phase ≠ tPhase.PreAccepted
+    invariant own_started : ∀ (l : Replica) (k : tKey), k ∈ l.rc → k.cid ∈ l.st
+    invariant own_known : ∀ (l : Replica) (k : tKey), k ∈ l.ac → k.cid ∈ l.st
+    invariant own_promised :
+      ∀ (l : Replica) (k : tKey) (rec : tRec), k ∈ l.rc → l.st[k.cid]? = some rec →
+        k.bal ≤ rec.bal
+    invariant own_vote :
+      ∀ (l : Replica) (k : tKey) (rec : tRec), k ∈ l.ac → l.st[k.cid]? = some rec →
+        rec.bal = k.bal →
+        rec.abal = k.bal ∧ rec.phase ≠ tPhase.Initial ∧ rec.phase ≠ tPhase.PreAccepted
+  }
+
+  -- An accepted record, and a reply that reports one, is of what the coordinator of its
+  -- ballot proposed. (Apart from `votes`: with a record leading to its coordinator, and a
+  -- message to its sender's record, the solvers' instantiation does not end.)
+  Lemma accepted {
+    invariant accepted_leader :
+      ∀ (x : Replica) (i : tId) (rec : tRec), x.st[i]? = some rec →
+        rec.phase = tPhase.Accepted → leader i rec.abal ∈ replicas
+    invariant accepted_proposed :
+      ∀ (x l : Replica) (i : tId) (rec : tRec), x.st[i]? = some rec →
+        rec.phase = tPhase.Accepted → l.ref = leader i rec.abal →
+        ({ cid := i, bal := rec.abal } : tKey) ∈ l.ac
+    invariant accepted_value :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (a : tAc), x.st[i]? = some rec →
+        rec.phase = tPhase.Accepted → l.ac[({ cid := i, bal := rec.abal } : tKey)]? = some a →
+        a.cmd = rec.cmd
+    invariant accepted_deps :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (a : tAc), x.st[i]? = some rec →
+        rec.phase = tPhase.Accepted → l.ac[({ cid := i, bal := rec.abal } : tKey)]? = some a →
+        a.deps = rec.dep
+    invariant reply_accepted_leader :
+      ∀ e : eRecoverOK, sent e s → e.phase = tPhase.Accepted →
+        leader e.cid e.abal ∈ replicas
+    invariant reply_accepted_proposed :
+      ∀ (e : eRecoverOK) (l : Replica), sent e s → e.phase = tPhase.Accepted →
+        l.ref = leader e.cid e.abal → ({ cid := e.cid, bal := e.abal } : tKey) ∈ l.ac
+    invariant reply_accepted_value :
+      ∀ (e : eRecoverOK) (l : Replica) (a : tAc), sent e s → e.phase = tPhase.Accepted →
+        l.ac[({ cid := e.cid, bal := e.abal } : tKey)]? = some a → a.cmd = e.cmd
+    invariant reply_accepted_deps :
+      ∀ (e : eRecoverOK) (l : Replica) (a : tAc), sent e s → e.phase = tPhase.Accepted →
+        l.ac[({ cid := e.cid, bal := e.abal } : tKey)]? = some a → a.deps = e.dep
+  }
+
+  -- What a `RecoverOK` says about its sender.
+  Lemma promises {
+    invariant promise_known :
+      ∀ (e : eRecoverOK) (x : Replica), sent e s → e.sender = x.ref → e.cid ∈ x.st
+    invariant promise_recorded :
+      ∀ (e : eRecoverOK) (x : Replica) (rec : tRec), sent e s → e.sender = x.ref →
+        x.st[e.cid]? = some rec → e.ballot ≤ rec.bal
+    invariant promise_unique :
+      ∀ e1 e2 : eRecoverOK, sent e1 s → sent e2 s → e1.sender = e2.sender → e1.cid = e2.cid →
+        e1.ballot = e2.ballot → e1.abal = e2.abal ∧ e1.phase = e2.phase ∧ e1.cmd = e2.cmd
+    invariant promise_unique_dep :
+      ∀ e1 e2 : eRecoverOK, sent e1 s → sent e2 s → e1.sender = e2.sender → e1.cid = e2.cid →
+        e1.ballot = e2.ballot → e1.dep = e2.dep
+    invariant promise_unique_init :
+      ∀ e1 e2 : eRecoverOK, sent e1 s → sent e2 s → e1.sender = e2.sender → e1.cid = e2.cid →
+        e1.ballot = e2.ballot → e1.initDep = e2.initDep
+    invariant promise_voted :
+      ∀ (e : eRecoverOK) (p : ePreAcceptOK), sent e s → sent p s → e.sender = p.sender →
+        e.cid = p.cid → e.phase ≠ tPhase.Initial
+    invariant promise_voted_deps :
+      ∀ (e : eRecoverOK) (p : ePreAcceptOK), sent e s → sent p s → e.sender = p.sender →
+        e.cid = p.cid → e.phase = tPhase.PreAccepted → e.dep = p.deps
+    invariant vote_gap :
+      ∀ (e1 : eRecoverOK) (e2 : eAcceptOK), sent e1 s → sent e2 s → e1.sender = e2.sender →
+        e1.cid = e2.cid → e2.ballot < e1.ballot →
+        e2.ballot ≤ e1.abal ∧ e1.phase ≠ tPhase.Initial ∧ e1.phase ≠ tPhase.PreAccepted
+  }
+
+  -- The replies to a recovery's `Recover`s.
+  Lemma recovery {
+    invariant rc_self :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → l.ref ∈ a.acks
+    invariant rc_bmax :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → sent e s →
+        e.sender ∈ a.acks → e.cid = k.cid → e.ballot = k.bal → e.abal ≤ a.bmax
+    invariant rc_flags :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → sent e s →
+        e.sender ∈ a.acks → e.cid = k.cid → e.ballot = k.bal → e.abal = a.bmax →
+        (e.phase = tPhase.Committed → a.com = true) ∧
+        (e.phase = tPhase.Accepted → a.acc = true)
+    invariant rc_top :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.bmax ≠ 0 →
+        a.com = false → a.acc = true
+    invariant rc_vfrom :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a →
+        (a.com = true ∨ a.acc = true) → a.vfrom ∈ a.acks
+    invariant rc_v :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a →
+        (a.com = true ∨ a.acc = true) → sent e s → e.sender = a.vfrom → e.cid = k.cid →
+        e.ballot = k.bal → e.abal = a.bmax ∧ e.cmd = a.vcmd ∧
+        (a.com = true → e.phase = tPhase.Committed) ∧ (a.com = false → e.phase = tPhase.Accepted)
+    invariant rc_v_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a →
+        (a.com = true ∨ a.acc = true) → sent e s → e.sender = a.vfrom → e.cid = k.cid →
+        e.ballot = k.bal → e.dep = a.vdeps
+    invariant rc_lead :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.lead = true →
+        k.cid.rep ∈ a.acks
+    invariant rc_led :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → k.cid.rep ∈ a.acks →
+        a.lead = true
+    invariant rc_pre_acks :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (x : PLean.MachineRef), l.rc[k]? = some a →
+        x ∈ a.pre → x ∈ a.acks
+    invariant rc_pany :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (x : PLean.MachineRef), l.rc[k]? = some a →
+        x ∈ a.pre → a.pany = true
+    invariant rc_pre :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → sent e s →
+        e.sender ∈ a.pre → e.cid = k.cid → e.ballot = k.bal → e.phase = tPhase.PreAccepted
+    invariant rc_pre_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → sent e s →
+        e.sender ∈ a.pre → e.cid = k.cid → e.ballot = k.bal → e.dep = e.initDep
+    invariant rc_not_pre :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → sent e s →
+        e.sender ∈ a.acks → ¬ (e.sender ∈ a.pre) → e.cid = k.cid → e.ballot = k.bal →
+        ¬ (e.phase = tPhase.PreAccepted ∧ e.dep = e.initDep)
+    invariant rc_l :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → a.late = true →
+        sent e s → e.sender = a.lfrom → e.cid = k.cid → e.ballot = k.bal →
+        e.phase = a.lphase ∧ e.cmd = a.lcmd
+    invariant rc_l_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (e : eRecoverOK), l.rc[k]? = some a → a.late = true →
+        sent e s → e.sender = a.lfrom → e.cid = k.cid → e.ballot = k.bal → e.dep = a.ldeps
+    invariant rc_llead :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.late = true →
+        a.lphase ≠ tPhase.Committed → a.lphase ≠ tPhase.Accepted → a.lfrom = k.cid.rep
+  }
+
+  -- A commit is of what the coordinator of its ballot decided: what it proposed, once a
+  -- quorum accepted it or a recovery found it committed, or the fast path's value.
+  Lemma decisions {
+    invariant commit_leader : ∀ e : eCommit, sent e s → leader e.cid e.ballot ∈ replicas
+    invariant commit_slow :
+      ∀ (e : eCommit) (l : Replica) (d : tAc), sent e s →
+        l.ac[({ cid := e.cid, bal := e.ballot } : tKey)]? = some d → d.done = true ∧ d.cmd = e.cmd
+    invariant commit_slow_deps :
+      ∀ (e : eCommit) (l : Replica) (d : tAc), sent e s →
+        l.ac[({ cid := e.cid, bal := e.ballot } : tKey)]? = some d → d.deps = e.deps
+    invariant commit_fast_known :
+      ∀ (e : eCommit) (l : Replica), sent e s → l.ref = leader e.cid e.ballot →
+        ¬ (({ cid := e.cid, bal := e.ballot } : tKey) ∈ l.ac) → e.ballot = 0 ∧ e.cid ∈ l.pa
+    invariant commit_fast :
+      ∀ (e : eCommit) (l : Replica) (f : tPa), sent e s →
+        ¬ (({ cid := e.cid, bal := e.ballot } : tKey) ∈ l.ac) → e.ballot = 0 →
+        l.pa[e.cid]? = some f → f.fast = true ∧ f.cmd = e.cmd
+    invariant commit_fast_deps :
+      ∀ (e : eCommit) (l : Replica) (f : tPa), sent e s →
+        ¬ (({ cid := e.cid, bal := e.ballot } : tKey) ∈ l.ac) → e.ballot = 0 →
+        l.pa[e.cid]? = some f → f.deps = e.deps
+    invariant committed_leader :
+      ∀ (x : Replica) (i : tId) (rec : tRec), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → leader i rec.abal ∈ replicas
+    invariant committed_slow :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (d : tAc), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → l.ac[({ cid := i, bal := rec.abal } : tKey)]? = some d →
+        d.done = true ∧ d.cmd = rec.cmd
+    invariant committed_slow_deps :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (d : tAc), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → l.ac[({ cid := i, bal := rec.abal } : tKey)]? = some d →
+        d.deps = rec.dep
+    invariant committed_fast_known :
+      ∀ (x l : Replica) (i : tId) (rec : tRec), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → l.ref = leader i rec.abal →
+        ¬ (({ cid := i, bal := rec.abal } : tKey) ∈ l.ac) → rec.abal = 0 ∧ i ∈ l.pa
+    invariant committed_fast :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (f : tPa), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → ¬ (({ cid := i, bal := rec.abal } : tKey) ∈ l.ac) →
+        rec.abal = 0 → l.pa[i]? = some f → f.fast = true ∧ f.cmd = rec.cmd
+    invariant committed_fast_deps :
+      ∀ (x l : Replica) (i : tId) (rec : tRec) (f : tPa), x.st[i]? = some rec →
+        rec.phase = tPhase.Committed → ¬ (({ cid := i, bal := rec.abal } : tKey) ∈ l.ac) →
+        rec.abal = 0 → l.pa[i]? = some f → f.deps = rec.dep
+    invariant reply_committed_leader :
+      ∀ e : eRecoverOK, sent e s → e.phase = tPhase.Committed →
+        leader e.cid e.abal ∈ replicas
+    invariant reply_committed_slow :
+      ∀ (e : eRecoverOK) (l : Replica) (d : tAc), sent e s → e.phase = tPhase.Committed →
+        l.ac[({ cid := e.cid, bal := e.abal } : tKey)]? = some d → d.done = true ∧ d.cmd = e.cmd
+    invariant reply_committed_slow_deps :
+      ∀ (e : eRecoverOK) (l : Replica) (d : tAc), sent e s → e.phase = tPhase.Committed →
+        l.ac[({ cid := e.cid, bal := e.abal } : tKey)]? = some d → d.deps = e.dep
+    invariant reply_committed_fast_known :
+      ∀ (e : eRecoverOK) (l : Replica), sent e s → e.phase = tPhase.Committed →
+        l.ref = leader e.cid e.abal → ¬ (({ cid := e.cid, bal := e.abal } : tKey) ∈ l.ac) →
+        e.abal = 0 ∧ e.cid ∈ l.pa
+    invariant reply_committed_fast :
+      ∀ (e : eRecoverOK) (l : Replica) (f : tPa), sent e s → e.phase = tPhase.Committed →
+        ¬ (({ cid := e.cid, bal := e.abal } : tKey) ∈ l.ac) → e.abal = 0 → l.pa[e.cid]? = some f →
+        f.fast = true ∧ f.cmd = e.cmd
+    invariant reply_committed_fast_deps :
+      ∀ (e : eRecoverOK) (l : Replica) (f : tPa), sent e s → e.phase = tPhase.Committed →
+        ¬ (({ cid := e.cid, bal := e.abal } : tKey) ∈ l.ac) → e.abal = 0 → l.pa[e.cid]? = some f →
+        f.deps = e.dep
+  }
+
+  -- How a recovery ended: the line of Figure 5 (`out`) and what held at that line.
+  Lemma evidence {
+    invariant rc_quorum :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.stage ≠ 0 →
+        (a.acks.card : Int) ≥ qsize
+    invariant rc_validating :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → (a.stage = 1 ∨ a.stage = 2) →
+        a.com = false ∧ a.acc = false ∧ a.lead = false ∧ a.pany = true ∧
+        (a.pre.card : Int) ≥ (a.acks.card : Int) - fastFail
+    invariant out_range :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.stage = 3 →
+        a.out = 54 ∨ a.out = 55 ∨ a.out = 56 ∨ a.out = 64 ∨ a.out = 65 ∨ a.out = 66 ∨
+        a.out = 71 ∨ a.out = 73 ∨ a.out = 75 ∨ a.out = 77 ∨ a.out = 78 ∨ a.out = 79 ∨
+        a.out = 80
+    invariant out_54 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 54 → a.com = true ∧ c.done = true ∧ c.cmd = a.vcmd
+    invariant out_54_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 54 → c.deps = a.vdeps
+    invariant out_55 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 55 → a.com = false ∧ a.acc = true ∧ c.cmd = a.vcmd
+    invariant out_55_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 55 → c.deps = a.vdeps
+    invariant out_56 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 56 → a.com = false ∧ a.acc = false ∧ a.lead = true ∧ c.cmd = 1
+    invariant out_80 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 80 →
+        a.com = false ∧ a.acc = false ∧ a.lead = false ∧ c.cmd = 1 ∧
+        ¬ (a.pany = true ∧ (a.pre.card : Int) ≥ (a.acks.card : Int) - fastFail)
+    invariant out_val :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.stage = 3 → a.out ≠ 54 →
+        a.out ≠ 55 → a.out ≠ 56 → a.out ≠ 80 →
+        a.com = false ∧ a.acc = false ∧ a.lead = false ∧ a.pany = true ∧
+        (a.pre.card : Int) ≥ (a.acks.card : Int) - fastFail
+    invariant out_64 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        (a.out = 64 ∨ a.out = 73) → c.cmd = a.pcmd
+    invariant out_64_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        (a.out = 64 ∨ a.out = 73) → c.deps = a.pdeps
+    invariant out_65 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 65 → anyCom a.inv = true ∧ c.cmd = 1
+    invariant out_66 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 66 →
+        (a.pre.card : Int) = (a.acks.card : Int) - fastFail ∧ anyOut a.inv a.acks = true ∧
+        c.cmd = 1
+    invariant out_71 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 71 → a.wit ∈ a.inv ∧ c.cmd = 1
+    invariant out_75 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 75 → a.wit ∈ a.inv ∧ a.wwit ∈ l.waits ∧ a.wwit.cid = a.wit.cid ∧ c.cmd = 1
+    invariant out_77 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 77 → a.late = true ∧ a.lphase = tPhase.Committed ∧ c.done = true ∧ c.cmd = a.lcmd
+    invariant out_77_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 77 → c.deps = a.ldeps
+    invariant out_78 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 78 → a.late = true ∧ a.lphase = tPhase.Accepted ∧ c.cmd = a.lcmd
+    invariant out_78_deps :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 78 → c.deps = a.ldeps
+    invariant out_79 :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (c : tAc), l.rc[k]? = some a → l.ac[k]? = some c →
+        a.out = 79 →
+        a.late = true ∧ a.lphase ≠ tPhase.Committed ∧ a.lphase ≠ tPhase.Accepted ∧ c.cmd = 1
+    invariant done_slow :
+      ∀ (l : Replica) (k : tKey) (c : tAc), l.ac[k]? = some c → c.done = true → k.bal = 0 →
+        (c.acks.card : Int) ≥ qsize
+    invariant done_quorum :
+      ∀ (l : Replica) (k : tKey) (c : tAc) (a : tRc), l.ac[k]? = some c → c.done = true →
+        l.rc[k]? = some a → a.out ≠ 54 → a.out ≠ 77 → (c.acks.card : Int) ≥ qsize
+    -- Line 71: the witness's command was committed with another payload than `Nop`, and
+    -- without this command among its dependencies.
+    invariant out_71_leader :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.out = 71 →
+        leader a.wit.cid a.wbal ∈ replicas
+    invariant out_71_slow :
+      ∀ (l c : Replica) (k : tKey) (a : tRc) (d : tAc), l.rc[k]? = some a → a.out = 71 →
+        c.ac[({ cid := a.wit.cid, bal := a.wbal } : tKey)]? = some d →
+        d.done = true ∧ d.cmd ≠ 1 ∧ ¬ (k.cid ∈ d.deps)
+    invariant out_71_fast_known :
+      ∀ (l c : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a → a.out = 71 →
+        c.ref = leader a.wit.cid a.wbal →
+        ¬ (({ cid := a.wit.cid, bal := a.wbal } : tKey) ∈ c.ac) →
+        a.wbal = 0 ∧ a.wit.cid ∈ c.pa
+    invariant out_71_fast :
+      ∀ (l c : Replica) (k : tKey) (a : tRc) (f : tPa), l.rc[k]? = some a → a.out = 71 →
+        ¬ (({ cid := a.wit.cid, bal := a.wbal } : tKey) ∈ c.ac) → a.wbal = 0 →
+        c.pa[a.wit.cid]? = some f → f.fast = true ∧ ¬ (k.cid ∈ f.deps)
+  }
+
+  -- A `Waiting` comes from a recovery that passed line 57.
+  Lemma waiting {
+    invariant waiting_leader :
+      ∀ w : eWaiting, sent w s → leader w.cid w.ballot ∈ replicas
+    invariant waiting_started :
+      ∀ (w : eWaiting) (l : Replica), sent w s → l.ref = leader w.cid w.ballot →
+        ({ cid := w.cid, bal := w.ballot } : tKey) ∈ l.rc
+    invariant waiting_validated :
+      ∀ (w : eWaiting) (l : Replica) (a : tRc), sent w s →
+        l.rc[({ cid := w.cid, bal := w.ballot } : tKey)]? = some a →
+        a.com = false ∧ a.acc = false ∧ a.lead = false ∧ a.pany = true ∧
+        (a.pre.card : Int) ≥ (a.acks.card : Int) - fastFail ∧ (a.acks.card : Int) ≥ qsize ∧
+        (a.pre.card : Int) = w.k
+    invariant waits_large :
+      ∀ (r : Replica) (w : tWaiting), w ∈ r.waits →
+        w.k > (replicas.card : Int) - maxFail - fastFail
+  }
+
+  -- The entries of a `ValidateOK`: commands outside the validated dependencies whose
+  -- payload conflicts with the validated one, and that do not depend on the command.
+  Lemma entries {
+    invariant validateok_sub :
+      ∀ (e : eValidateOK) (l : Replica), sent e s → l.ref = (e.cid).rep → e.cid ∈ l.pa
+    invariant entry_ne : ∀ (e : eValidateOK) (y : tInv), sent e s → y ∈ e.inv → y.cid ≠ e.cid
+    invariant entry_out :
+      ∀ (e : eValidateOK) (y : tInv) (l0 : Replica) (f0 : tPa), sent e s → y ∈ e.inv →
+        l0.pa[e.cid]? = some f0 → ¬ (y.cid ∈ f0.deps)
+    invariant entry_rep :
+      ∀ (e : eValidateOK) (y : tInv), sent e s → y ∈ e.inv → y.com = false →
+        y.cid.rep ∈ replicas
+    invariant entry_sub :
+      ∀ (e : eValidateOK) (y : tInv) (lx : Replica), sent e s → y ∈ e.inv → y.com = false →
+        lx.ref = y.cid.rep → y.cid ∈ lx.pa
+    invariant entry_rival :
+      ∀ (e : eValidateOK) (y : tInv) (lx l0 : Replica) (fx f0 : tPa), sent e s → y ∈ e.inv →
+        y.com = false → lx.pa[y.cid]? = some fx → l0.pa[e.cid]? = some f0 →
+        conflicts f0.cmd fx.cmd = true ∧ ¬ (e.cid ∈ fx.deps)
+    invariant entry_com_leader :
+      ∀ (e : eValidateOK) (y : tInv), sent e s → y ∈ e.inv → y.com = true →
+        leader y.cid y.bal ∈ replicas
+    invariant entry_com_slow :
+      ∀ (e : eValidateOK) (y : tInv) (ly : Replica) (d : tAc), sent e s → y ∈ e.inv →
+        y.com = true → ly.ac[({ cid := y.cid, bal := y.bal } : tKey)]? = some d →
+        d.done = true ∧ d.cmd ≠ 1 ∧ ¬ (e.cid ∈ d.deps)
+    invariant entry_com_conf :
+      ∀ (e : eValidateOK) (y : tInv) (ly l0 : Replica) (d : tAc) (f0 : tPa), sent e s →
+        y ∈ e.inv → y.com = true → ly.ac[({ cid := y.cid, bal := y.bal } : tKey)]? = some d →
+        l0.pa[e.cid]? = some f0 → conflicts f0.cmd d.cmd = true
+    invariant entry_com_fast_known :
+      ∀ (e : eValidateOK) (y : tInv) (ly : Replica), sent e s → y ∈ e.inv → y.com = true →
+        ly.ref = leader y.cid y.bal → ¬ (({ cid := y.cid, bal := y.bal } : tKey) ∈ ly.ac) →
+        y.bal = 0 ∧ y.cid ∈ ly.pa
+    invariant entry_com_fast :
+      ∀ (e : eValidateOK) (y : tInv) (ly : Replica) (fx : tPa), sent e s → y ∈ e.inv →
+        y.com = true → ¬ (({ cid := y.cid, bal := y.bal } : tKey) ∈ ly.ac) → y.bal = 0 →
+        ly.pa[y.cid]? = some fx → fx.fast = true ∧ ¬ (e.cid ∈ fx.deps)
+    invariant entry_com_fconf :
+      ∀ (e : eValidateOK) (y : tInv) (ly l0 : Replica) (fx f0 : tPa), sent e s → y ∈ e.inv →
+        y.com = true → ¬ (({ cid := y.cid, bal := y.bal } : tKey) ∈ ly.ac) → y.bal = 0 →
+        ly.pa[y.cid]? = some fx → l0.pa[e.cid]? = some f0 → conflicts f0.cmd fx.cmd = true
+  }
+
+  -- Once the initial coordinator took the fast path, it answers a `Recover` with an
+  -- accepted or committed record.
+  Lemma fastpath {
+    invariant fast_own_known :
+      ∀ (l : Replica) (i : tId) (f : tPa), l.pa[i]? = some f → f.fast = true → i ∈ l.st
+    invariant fast_own :
+      ∀ (l : Replica) (i : tId) (f : tPa) (rec : tRec), l.pa[i]? = some f → f.fast = true →
+        l.st[i]? = some rec → rec.phase ≠ tPhase.Initial ∧ rec.phase ≠ tPhase.PreAccepted
+    invariant fast_reply :
+      ∀ (e : eRecoverOK) (l : Replica) (f : tPa), sent e s → e.sender = l.ref →
+        l.pa[e.cid]? = some f → f.fast = true →
+        e.phase ≠ tPhase.Initial ∧ e.phase ≠ tPhase.PreAccepted
+  }
+
+  Theorem safety {
+    -- Invariant 9 of the paper: a decided value is the one every later ballot proposes.
+    invariant decided_proposed :
+      ∀ (l1 l2 : Replica) (k1 k2 : tKey) (a1 a2 : tAc), l1.ac[k1]? = some a1 →
+        a1.done = true → l2.ac[k2]? = some a2 → k1.cid = k2.cid → k1.bal < k2.bal →
+        a1.cmd = a2.cmd ∧ a1.deps = a2.deps
+    -- Invariant 10: so is the value of the fast path.
+    invariant fast_proposed :
+      ∀ (l1 l2 : Replica) (i : tId) (k2 : tKey) (f : tPa) (a2 : tAc), l1.pa[i]? = some f →
+        f.fast = true → l2.ac[k2]? = some a2 → k2.cid = i →
+        f.cmd = a2.cmd ∧ f.deps = a2.deps
+    -- Invariant 1 (Agreement): a command is committed with one payload and one set of
+    -- dependencies.
+    invariant agreement :
+      ∀ (p q : Replica) (i : tId) (r1 r2 : tRec), p.st[i]? = some r1 → q.st[i]? = some r2 →
+        r1.phase = tPhase.Committed → r2.phase = tPhase.Committed →
+        r1.cmd = r2.cmd ∧ r1.dep = r2.dep
+  }
+
+  Proof {
+    prove config ;
+    prove senders using config ;
+    prove routing using config, senders ;
+    prove sizes ;
+    prove leaders ;
+    prove conflict_facts ;
+    prove set_facts ;
+    prove owners using leaders ;
+    prove stages using owners ;
+    prove records ;
+    prove initial using config, senders, records, owners ;
+    prove values using records, initial, owners ;
+    prove voters using records ;
+    prove witnesses ;
+    prove ordering using config, senders, records, initial, values, voters, conflict_facts,
+      set_facts, owners ;
+    prove phase1 using owners, stages, records, initial, voters ;
+    prove votes using config, senders, leaders, owners, stages, records, initial, phase1 ;
+    prove promises using config, senders, records, voters, votes ;
+    prove recovery using config, senders, records, promises ;
+    prove accepted using config, senders, leaders, owners, stages, votes ;
+    prove decisions using config, leaders, owners, stages, records, initial, votes, accepted ;
+    prove evidence using owners, stages, records, decisions ;
+    prove waiting using leaders, owners, evidence ;
+    prove entries using config, leaders, owners, stages, records, initial, set_facts,
+      decisions ;
+    prove fastpath using records, promises ;
+    prove safety using config, senders, sizes, leaders, conflict_facts, owners, stages, records,
+      initial, values, voters, ordering, phase1, votes, promises, recovery, decisions,
+      evidence, waiting, entries, fastpath, witnesses, accepted ;
+  }
+
+end EPaxos
+
+#gen_module EPaxos
+#pwf        EPaxos

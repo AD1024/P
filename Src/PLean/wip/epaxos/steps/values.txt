@@ -1,0 +1,3 @@
+values_frame eSubmit ePreAccept ePreAcceptOK eAccept eAcceptOK eCommit eRecover eRecoverOK
+  eValidate eValidateOK eWaiting eDecidePreAccept eDecideAccept eStartRecover eDecideRecover
+  eDecideValidate eWaitCommitted eWaitClear eWaitWaiting eWaitLate

@@ -1,0 +1,71 @@
+
+namespace EPaxos
+open PLean Std.WP
+
+/-! ## No step fails
+
+A step fails only by sending to no machine. Every target is a replica (`config`,
+`senders`); the other invariants are left out of the solvers' queries. -/
+
+open Lean in
+set_option hygiene false in
+/-- `replica_safe ev`: a Replica's step on `ev` does not fail. -/
+local macro "replica_safe " ev:ident : command =>
+  let n := ev.getId
+  `(set_option maxHeartbeats 4000000 in
+    @[pverifyProof] theorem $(mkIdent (`Replica.Run ++ n.appendAfter "_safe")) :
+      ∀ (g : GW) (i : Nat) (src dst : MachineRef) (pl : $(mkIdent (n.appendAfter "_payload"))),
+        Framework g → g.error = none → AllInv g →
+        g.net i = some { src := src, dst := dst, ev := $(mkIdent (`E ++ n)) pl } →
+        g.log i = some { src := src, dst := dst, ev := $(mkIdent (`E ++ n)) pl } →
+        i < g.clock → (g.machines dst).state = some S.Replica_Run →
+        (g.machines dst).pending = none → (g.machines dst).waiting = none →
+        (g.machines dst).halted = false →
+        RunSafe (GWorld.consume g i) dst (g.machines dst)
+          ($(mkIdent (`Replica.Run ++ n.appendAfter "_handler")) pl) := by
+      intro g i src dst pl hF hE hAll hnet hlog hi hst
+      obtain ⟨hc, hsd, -⟩ := hAll
+      pverify_auto)
+
+replica_safe eSubmit
+replica_safe ePreAccept
+replica_safe ePreAcceptOK
+replica_safe eAccept
+replica_safe eAcceptOK
+replica_safe eCommit
+replica_safe eRecover
+replica_safe eRecoverOK
+replica_safe eValidate
+replica_safe eValidateOK
+replica_safe eWaiting
+replica_safe eDecidePreAccept
+replica_safe eDecideAccept
+replica_safe eStartRecover
+replica_safe eDecideRecover
+replica_safe eDecideValidate
+replica_safe eWaitCommitted
+replica_safe eWaitClear
+replica_safe eWaitWaiting
+replica_safe eWaitLate
+
+@[pverifyProof] theorem Replica.Run.entry_safe :
+    ∀ (g : GW) (m : MachineRef) (arg : G),
+      Framework g → g.error = none → AllInv g →
+        (g.machines m).state = some S.Replica_Run → (g.machines m).pending = some arg →
+        (g.machines m).halted = false →
+        RunSafe g m { g.machines m with pending := none } (Replica.Run.entry arg) := by
+  intro g m arg hF hE hAll
+  obtain ⟨hc, hsd, -⟩ := hAll
+  pverify_auto
+
+@[pverifyProof] theorem Env.Run.entry_safe :
+    ∀ (g : GW) (m : MachineRef) (arg : G),
+      Framework g → g.error = none → AllInv g →
+        (g.machines m).state = some S.Env_Run → (g.machines m).pending = some arg →
+        (g.machines m).halted = false →
+        RunSafe g m { g.machines m with pending := none } (Env.Run.entry arg) := by
+  intro g m arg hF hE hAll
+  obtain ⟨hc, hsd, -⟩ := hAll
+  pverify_auto
+
+end EPaxos

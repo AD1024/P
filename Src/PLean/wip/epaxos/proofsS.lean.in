@@ -1,0 +1,28 @@
+
+namespace EPaxos
+open PLean Std.WP
+
+set_option hygiene false in
+/-- The two halves of each of `safety`'s invariants, as hypotheses of their own, in place of
+`hT : safety g`. Each of the three concludes a payload equation and a set equation, and the
+solvers instantiate such a hypothesis only for a goal that names a member of the sets. -/
+scoped macro "safety_halves" : tactic => `(tactic| (
+  have dp := fun (l1 : Replica) h1 (l2 : Replica) h2 (k1 k2 : tKey) (a1 a2 : tAc)
+      p1 p2 p3 p4 p5 =>
+    (safety.decided_proposed hT l1 h1 l2 h2 k1 k2 a1 a2 p1 p2 p3 p4 p5).1
+  have dpd := fun (l1 : Replica) h1 (l2 : Replica) h2 (k1 k2 : tKey) (a1 a2 : tAc)
+      p1 p2 p3 p4 p5 =>
+    (safety.decided_proposed hT l1 h1 l2 h2 k1 k2 a1 a2 p1 p2 p3 p4 p5).2
+  have fp := fun (l1 : Replica) h1 (l2 : Replica) h2 (i : tId) (k2 : tKey) (f : tPa) (a2 : tAc)
+      p1 p2 p3 p4 =>
+    (safety.fast_proposed hT l1 h1 l2 h2 i k2 f a2 p1 p2 p3 p4).1
+  have fpd := fun (l1 : Replica) h1 (l2 : Replica) h2 (i : tId) (k2 : tKey) (f : tPa) (a2 : tAc)
+      p1 p2 p3 p4 =>
+    (safety.fast_proposed hT l1 h1 l2 h2 i k2 f a2 p1 p2 p3 p4).2
+  have ag := fun (p : Replica) hp (q : Replica) hq (i : tId) (r1 r2 : tRec) p1 p2 p3 p4 =>
+    (safety.agreement hT p hp q hq i r1 r2 p1 p2 p3 p4).1
+  have agd := fun (p : Replica) hp (q : Replica) hq (i : tId) (r1 r2 : tRec) p1 p2 p3 p4 =>
+    (safety.agreement hT p hp q hq i r1 r2 p1 p2 p3 p4).2
+  clear hT))
+
+end EPaxos

@@ -1,0 +1,136 @@
+/-
+EPaxos: EPaxos*, the corrected Egalitarian Paxos of
+
+  Fedor Ryabinin, Alexey Gotsman and Pierre Sutra. "Making Democracy Work: Fixing and
+  Simplifying Egalitarian Paxos". OPODIS 2025, doi:10.4230/LIPIcs.OPODIS.2025.22; extended
+  version: arXiv:2511.02743.
+
+The model is the paper's commit protocol (Figure 3) and recovery protocol (Figure 5, with
+the highlighted lines of the optimized protocol), read together with the authors' TLA+
+specification of them, `EPaxosCommitWithRecovery.tla` by Alexandre Siret (an ancillary file
+of the arXiv version). Line numbers in the comments are the paper's. The execution protocol
+(Figure 1) is not modelled.
+
+EPaxos* replaces the recovery of Egalitarian Paxos (Moraru, Andersen and Kaminsky, SOSP
+2013). That protocol's TLA+ specification keeps one ballot per command where two are needed:
+
+  Pierre Sutra. "On the correctness of Egalitarian Paxos". Information Processing Letters
+  156, 2020; arXiv:1906.10917.
+
+EPaxos* keeps both: `bal`, the ballot a replica takes part in, and `abal`, the ballot it
+last accepted at.
+
+Replicas agree, for each command, on its payload and on its dependencies: the conflicting
+commands that are to be executed before it. A replica that gets a command from a client is
+its initial coordinator. It gives the command an identifier, pre-accepts it with the
+conflicting commands it knows as initial dependencies, and sends `PreAccept` to the others.
+A replica that pre-accepts adds the conflicting commands it knows and answers `PreAcceptOK`
+with the result. With answers from `n - f` replicas the coordinator decides:
+- the fast path, when `n - e` of the answers are the initial dependencies: it commits the
+  command with these;
+- else the slow path: it proposes the union of the answers in `Accept`, and commits once
+  `n - f` replicas answered `AcceptOK`.
+A replica that suspects a coordinator recovers the command at a ballot it owns: it sends
+`Recover`, and the others join the ballot and report their record (`RecoverOK`). With
+`n - f` reports, it takes those of the highest `abal`, and
+- commits a committed report's value (line 54), or proposes an accepted report's (line 55);
+- else proposes `Nop` if the initial coordinator reported (line 56);
+- else, if all but `e` of the reports are of records pre-accepted with the initial
+  dependencies (line 57), the command may have taken the fast path. The replica asks the
+  reporters to validate that value (`Validate`): each answers the set `I` of the commands
+  it knows that conflict with the command, are not among its dependencies, and do not
+  depend on it (`ValidateOK`). With no such command the replica proposes the value (line
+  64); with a committed one, or one whose initial coordinator did not report while exactly
+  `|Q| - e` reports are pre-accepted, it proposes `Nop` (line 66); otherwise it tells the
+  others that it waits (`Waiting`), until the commands of `I` are committed (lines 70-73),
+  one of them is found waiting too (line 74), or a report from outside the quorum settles
+  the matter (line 76);
+- else proposes `Nop` (line 80).
+
+Encoding. A command identifier is `(rep, num)`: the initial coordinator and its count of
+submitted commands. Payloads are `Int`: `0` is `⊥`, `1` is `Nop`, and clients submit other
+values; `conf` is the conflict relation on these, `conflicts` extends it to `⊥` (conflicts
+with nothing) and `Nop` (with everything). A replica's record of a command (`st`) is the
+paper's `phase`, `bal`, `abal`, `cmd`, `initCmd`, `dep`, `initDep`; no record stands for the
+initial values. A replica keeps the answers to what it coordinates per attempt, and the
+record of an attempt is never reused: `pa` (the `PreAcceptOK`s of a command), `ac` (what it
+proposed in the `Accept`s of a ballot, and the `AcceptOK`s), `rc` (a recovery: what lines
+52-59 need from the `RecoverOK`s, the `ValidateOK`s, a late `RecoverOK`). Ballot 0 belongs
+to the initial coordinator, ballot `b ≥ 1` to `ballotOwner b`. The steps the TLA+ takes for
+some replica and command (`HandlePreAcceptOK`, `HandleAcceptOK`, `StartRecover`,
+`HandleRecoverOK`, `HandleValidateOK`, and the cases of `HandlePostWaiting`) are events an
+`Env` machine sends, with the command, the ballot or the entry of `I` they are about; `Env`
+also submits commands. An `Env` sends one message, of any of these kinds; an initial world
+has any number of `Env` machines, with any values, and a message is delivered at any time or
+never. A replica counts its own answer at once and also sends it to itself, as the TLA+ keeps
+it among the messages.
+
+Ghost state, for the proof only: the `out` of a recovery is the line of Figure 5 that ended
+it, `wit`, `wbal` and `wwit` what that line was about, `vfrom` and `lfrom` who sent the
+reports it kept; an entry of `I` has the `abal` of the record it is about; a `Waiting` has
+the ballot of the recovery.
+
+Initial worlds assume: `replicas` is the set of Replica machines, with empty maps; an `Env`
+names a replica; and the bound on the number of replicas, `n ≥ max {2e + f + 1, 2f + 1}`.
+The parameters `f` (`maxFail`) and `e` (`fastFail`), `ballotOwner` and `conf` are otherwise
+arbitrary.
+
+Safety (`agreement`) is the paper's Invariant 1 and the TLA+'s `Agreement`: two replicas
+that committed a command hold the same payload and the same dependencies for it.
+
+Deviations from the paper and its TLA+:
+- The bound on `n` is that of the paper's baseline protocol (Theorem 10), not the optimized
+  protocol's `n ≥ max {2e + f - 1, 2f + 1}` (Theorem 14), although the model has the
+  optimized protocol's lines. The proof below shows that a command conflicting with one
+  that has its fast quorum, and outside its dependencies, never passes line 57; that needs
+  `n - f > 2e`. At the smaller bound the paper's argument is by induction on the length of
+  the execution, which this proof does not have.
+- A replica that has accepted or committed a command ignores a `Validate` for it. The paper
+  shows that such a replica gets none (Proposition 17, case (ii)): the coordinator waits for
+  every `ValidateOK` before it proposes, and sends one `Validate` to each replica. That a
+  loop sends one message to each cannot be stated in a loop invariant here, hence the guard.
+- A coordinator that has itself committed the command does not propose at lines 55-80; the
+  TLA+ has the same guard (`ApplyAccept`).
+- Any replica may recover any command, known to it or not (the TLA+ asks that it has seen
+  the command), any number of times, at any ballot it owns above its own.
+- A late `RecoverOK` (line 76) is for the recovery's ballot, as in the paper; the TLA+ does
+  not compare ballots there.
+- A coordinator decides from the answers delivered to it. The TLA+ reads every answer sent
+  so far; delivering them all first gives its behaviours.
+
+Proof. The invariants are in small lemmas, one kind of fact each: who holds an attempt's
+record (`owners`, `stages`), what records and messages carry (`records`, `initial`,
+`values`), what an answer says about its sender (`voters`, `votes`, `promises`), what a
+coordinator's record says about the answers (`phase1`, `recovery`, `evidence`, `waiting`,
+`entries`), and where an accepted or a committed value comes from (`accepted`,
+`decisions`). `witnesses` has the invariants that conclude that a message exists.
+`ordering` is the paper's Invariant 8. The theorem has, with `agreement`, the paper's
+Invariants 9 and 10 (`decided_proposed`, `fast_proposed`).
+
+Two points of style are for the solvers. A value is a payload and a set of dependencies;
+outside the theorem the two halves are separate invariants (`…_value` and `…_deps`), since
+a hypothesis that concludes a set equality is instantiated only for a goal that names a
+member of the sets. And the coordinator of a ballot is said to be among `replicas`
+(`…_leader`), not to be a Replica machine: that would read the state of a machine the
+hypothesis computes, for every record.
+
+The argument is proved by hand, as lemmas about one world (`Examples/EPaxos/Agreement.lean`):
+- the slow path (`slow_core`, `commit_agrees`, `recover_decided`): a recovery above a
+  proposal that a quorum accepted holds an accepted or committed report of its value;
+- the fast path (`fast_core`, Invariant 7; `fast_agrees`, Invariant 10): once `n - e`
+  replicas pre-accepted a command with its initial dependencies, a recovery of it finds
+  `|Q| - e` of them and validates that value, and no line proposes `Nop`. If the initial
+  coordinator reported, its report is of an accepted or committed record (`fast_reply`),
+  so line 56 does not apply. A command that would invalidate the recovery was not committed
+  with another payload than `Nop` (`rival_not_proposed`, by induction on ballots over how
+  its value was chosen: Proposition 17), has no recovery past line 57
+  (`rival_not_validated`), and its initial coordinator reported (`inv_out_blocked`, Lemma
+  11): each time, a replica would have pre-accepted both commands without either among the
+  other's dependencies (`voters_disjoint`).
+The obligations of `safety` for the steps that propose or commit take these lemmas in place
+of the invariants, and the solvers do the rest (`Examples/EPaxos/Steps/Safety.lean`). The
+obligations of the lemmas proved `using` others are stated in `Examples/EPaxos/Steps/` as
+well, each with the premises it needs: with all of them, normalising an obligation's
+hypotheses for each of its goals takes minutes.
+-/
+

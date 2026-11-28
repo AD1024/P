@@ -1,0 +1,56 @@
+ordering_frame ePreAcceptOK eAccept eAcceptOK eCommit eRecover eRecoverOK eValidate eValidateOK
+  eWaiting eDecidePreAccept eDecideAccept eStartRecover eDecideRecover eDecideValidate
+  eWaitCommitted eWaitClear eWaitWaiting eWaitLate
+
+ordering_step eSubmit =>
+  have k3 : ¬ ({ rep := dst, num := (g.machines dst).fields.Replica_next } : tId) ∈
+        (g.machines dst).fields.Replica_pa →
+      (∀ (e : Msg E), is_ePreAcceptOK e → sent e g → (ePreAcceptOK_payload_of e).cid ≠
+        { rep := dst, num := (g.machines dst).fields.Replica_next }) ∧
+      (∀ (l : MachineRef), is_Replica l g →
+        ¬ ({ rep := dst, num := (g.machines dst).fields.Replica_next } : tId) ∈
+          (g.machines l).fields.Replica_pa) := by
+    intro hfresh
+    refine ⟨fun e he hs => fresh_no_reply g h_config h_senders h_initial h_voters dst hst _ hfresh e he hs, ?_⟩
+    intro l hl hm
+    have := owners.pa_owner h_owners ⟨l⟩ hl _ hm
+    have hld : l = dst := this
+    rw [hld] at hm
+    exact hfresh hm
+  have k4 : ∀ (e : Msg E), is_ePreAcceptOK e → sent e g →
+      (ePreAcceptOK_payload_of e).sender = dst → ∀ (l1 : MachineRef) (f1 : tPa),
+      is_Replica l1 g →
+      (g.machines l1).fields.Replica_pa.get (ePreAcceptOK_payload_of e).cid = some f1 →
+      (conflicts f1.cmd pl = true ∨ conflicts pl f1.cmd = true) →
+      (ePreAcceptOK_payload_of e).cid ∈ conflictIds (g.machines dst).fields.Replica_st pl :=
+    fun e he hs hsnd l1 f1 hl1 hf1 hcf =>
+      known_conflict g h_records h_values h_voters dst hst e he hs hsnd l1 hl1 f1 hf1 pl hcf
+  clear_premises
+  pverify_auto
+
+ordering_step ePreAccept =>
+  have hv := initial.preaccept_value h_initial ⟨i, src, dst, E.ePreAccept pl⟩ ⟨pl, rfl⟩
+  have hvd := initial.preaccept_deps h_initial ⟨i, src, dst, E.ePreAccept pl⟩ ⟨pl, rfl⟩
+  have k1 : ∀ (e : Msg E), is_ePreAcceptOK e → sent e g →
+      (ePreAcceptOK_payload_of e).sender = dst → ∀ (l1 l2 : MachineRef) (f1 f2 : tPa),
+      is_Replica l1 g → is_Replica l2 g →
+      (g.machines l1).fields.Replica_pa.get (ePreAcceptOK_payload_of e).cid = some f1 →
+      (g.machines l2).fields.Replica_pa.get pl.cid = some f2 →
+      (conflicts f1.cmd f2.cmd = true ∨ conflicts f2.cmd f1.cmd = true) →
+      (ePreAcceptOK_payload_of e).cid ∈
+        unionOf pl.deps (conflictIds (g.machines dst).fields.Replica_st pl.cmd) := by
+    intro e he hs hsnd l1 l2 f1 f2 hl1 hl2 hf1 hf2 hc
+    have h2 : pl.cmd = f2.cmd := hv ⟨l2⟩ hl2 f2 hlog hf2
+    exact (unionOf_mem _ _ _).mpr (Or.inr
+      (known_conflict g h_records h_values h_voters dst hst e he hs hsnd l1 hl1 f1 hf1 pl.cmd (by rw [h2]; exact hc)))
+  have k2 : ∀ (l : MachineRef) (f : tPa) (y : tId), is_Replica l g →
+      (g.machines l).fields.Replica_pa.get pl.cid = some f → y ∈ f.deps →
+      y ∈ unionOf pl.deps (conflictIds (g.machines dst).fields.Replica_st pl.cmd) := by
+    intro l f y hl hf hy
+    have h2 := hvd ⟨l⟩ hl f hlog hf
+    exact (unionOf_mem _ _ _).mpr (Or.inl ((h2 y).trans hy))
+  clear hv hvd
+  clear_premises
+  pverify_auto
+  all_goals
+    (apply order_after_preaccept g dst pl.sender pl.cid _ (by assumption) k1 <;> assumption)

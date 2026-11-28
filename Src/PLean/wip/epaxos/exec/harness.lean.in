@@ -1,0 +1,95 @@
+
+namespace EPaxos
+open PLean
+
+abbrev Wd := PLean.World S E F G W
+
+def mkReplica : MachineState S E F G W :=
+  { «state» := some S.Replica_Run, fields := default, pending := none, waiting := none,
+    halted := false }
+
+/-- Replicas `1 … n`; entries already run. -/
+def w0 (n : Nat) : Wd :=
+  { machines := fun r => if 1 ≤ r ∧ r ≤ n then mkReplica else default
+    nextRef := 10, net := fun _ => none, clock := 0, error := none }
+
+def inject (w : Wd) (dst : Nat) (ev : E) : Wd :=
+  { w with net := fun j => if j = w.clock then some ⟨0, dst, ev⟩ else w.net j, clock := w.clock + 1 }
+
+def findPkt (w : Wd) (p : Packet E → Bool) : Option Nat :=
+  (List.range w.clock).find? fun j => match w.net j with | some pk => p pk | none => false
+
+inductive Act where
+  /-- A client's or timer's message, delivered at once. -/
+  | poke (dst : Nat) (ev : E)
+  /-- Deliver the oldest in-flight packet that matches. -/
+  | dlv (name : String) (p : Packet E → Bool)
+
+def runAct (ws : Wd × List String) : Act → Wd × List String
+  | .poke dst ev => (PLean.step prog (inject ws.1 dst ev) (.deliver ws.1.clock) (fun _ => 0), ws.2)
+  | .dlv name p =>
+    match findPkt ws.1 p with
+    | some j => (PLean.step prog ws.1 (.deliver j) (fun _ => 0), ws.2)
+    | none => (ws.1, ws.2 ++ [name])
+
+def runActs (w : Wd) (as : List Act) : Wd × List String := as.foldl runAct (w, [])
+
+def phN : tPhase → String
+  | .Initial => "initial" | .PreAccepted => "preaccepted" | .Accepted => "accepted"
+  | .Committed => "COMMITTED"
+
+def showIds (d : PSet tId) : String := toString (d.support.map fun j => (j.rep, j.num))
+
+def showRec (w : Wd) (r : Nat) (i : tId) : String :=
+  match (w.machines r).fields.Replica_st.get i with
+  | some x => s!"{phN x.phase} bal={x.bal} abal={x.abal} cmd={x.cmd} dep={showIds x.dep} initCmd={x.initCmd} initDep={showIds x.initDep}"
+  | none => "-"
+
+def showRc (w : Wd) (r : Nat) (i : tId) (b : Int) : String :=
+  match (w.machines r).fields.Replica_rc.get { cid := i, bal := b } with
+  | some a => s!"recovery of ({i.rep},{i.num}) at ballot {b} by {r}: Q={a.acks.support} bmax={a.bmax} com={a.com} acc={a.acc} lead={a.lead} R={a.pre.support} stage={a.stage} I={a.inv.support.map fun y => ((y.cid.rep, y.cid.num), y.com)} line={a.out}"
+  | none => s!"no recovery of ({i.rep},{i.num}) at ballot {b} by {r}"
+
+def report (r : Wd × List String) (n : Nat) (ids : List tId) : String :=
+  let w := r.1
+  let err := match w.error with | none => "none" | some e => reprStr e
+  let lines := ids.map fun i =>
+    s!"command ({i.rep},{i.num}):\n" ++
+      String.intercalate "\n" ((List.range n).map fun r => s!"   replica {r+1}: {showRec w (r+1) i}")
+  s!"error = {err}\nnot delivered (no such packet): {r.2}\n" ++ String.intercalate "\n" lines
+
+-- packet predicates: destination, command, (ballot,) sender
+def pPreAccept (dst : Nat) (i : tId) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.ePreAccept p => p.cid == i | _ => false
+def pPreAcceptOK (dst : Nat) (i : tId) (src : Nat) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.ePreAcceptOK p => p.cid == i && p.sender == src | _ => false
+def pAccept (dst : Nat) (i : tId) (b : Int) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.eAccept p => p.cid == i && p.ballot == b | _ => false
+def pAcceptOK (dst : Nat) (i : tId) (b : Int) (src : Nat) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with
+    | E.eAcceptOK p => p.cid == i && p.ballot == b && p.sender == src | _ => false
+def pCommit (dst : Nat) (i : tId) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.eCommit p => p.cid == i | _ => false
+def pRecover (dst : Nat) (i : tId) (b : Int) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.eRecover p => p.cid == i && p.ballot == b | _ => false
+def pRecoverOK (dst : Nat) (i : tId) (b : Int) (src : Nat) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with
+    | E.eRecoverOK p => p.cid == i && p.ballot == b && p.sender == src | _ => false
+def pValidate (dst : Nat) (i : tId) (b : Int) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.eValidate p => p.cid == i && p.ballot == b | _ => false
+def pValidateOK (dst : Nat) (i : tId) (b : Int) (src : Nat) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with
+    | E.eValidateOK p => p.cid == i && p.ballot == b && p.sender == src | _ => false
+def pWaiting (dst : Nat) (i : tId) : Packet E → Bool := fun pk =>
+  pk.dst == dst && match pk.ev with | E.eWaiting p => p.cid == i | _ => false
+
+-- a full exchange: deliver the request to `dst` and its reply to `src`
+def preAccept (src dst : Nat) (i : tId) : List Act :=
+  [.dlv s!"PreAccept {src}→{dst}" (pPreAccept dst i), .dlv s!"PreAcceptOK {dst}→{src}" (pPreAcceptOK src i dst)]
+def accept (src dst : Nat) (i : tId) (b : Int) : List Act :=
+  [.dlv s!"Accept {src}→{dst}" (pAccept dst i b), .dlv s!"AcceptOK {dst}→{src}" (pAcceptOK src i b dst)]
+def recover (src dst : Nat) (i : tId) (b : Int) : List Act :=
+  [.dlv s!"Recover {src}→{dst}" (pRecover dst i b), .dlv s!"RecoverOK {dst}→{src}" (pRecoverOK src i b dst)]
+def validate (src dst : Nat) (i : tId) (b : Int) : List Act :=
+  [.dlv s!"Validate {src}→{dst}" (pValidate dst i b), .dlv s!"ValidateOK {dst}→{src}" (pValidateOK src i b dst)]
+def self (name : String) (p : Packet E → Bool) : List Act := [.dlv name p]
